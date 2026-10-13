@@ -62,14 +62,11 @@ export function create_meeting(
     leadId = lead.id;
   }
 
+  // A schedule may be created with or WITHOUT assigning another employee, but
+  // it always belongs to the creator's account: whoever is signed in is always
+  // attached as a participant. That guarantees the meeting can never be missing
+  // from the creator's own calendar and is always tied to a real user id.
   const employeeIds = normalizeEmployeeIds(input.employeeIds);
-  if (employeeIds.length === 0) {
-    throw new SchedulingError('Select at least one employee to attend the meeting');
-  }
-
-  // Whoever schedules a meeting is always one of its attendees, so the
-  // creator can never end up with a meeting that is missing from their own
-  // calendar.
   if (!employeeIds.includes(actor.id)) employeeIds.push(actor.id);
 
   const offsets = normalizeReminderOffsets(
@@ -161,6 +158,13 @@ export function update_meeting(
   let nextEmployeeIds: number[] | undefined;
   if (input.employeeIds !== undefined) {
     nextEmployeeIds = normalizeEmployeeIds(input.employeeIds);
+    // The schedule always stays attached to the account that created it, and a
+    // non-admin editor always keeps themselves on it. Passing an empty list
+    // therefore means "creator only", never "nobody" - a meeting can never be
+    // orphaned away from its owner.
+    if (!nextEmployeeIds.includes(existing.created_by)) {
+      nextEmployeeIds.push(existing.created_by);
+    }
     if (actor.role !== 'admin' && !nextEmployeeIds.includes(actor.id)) {
       nextEmployeeIds.push(actor.id);
     }
@@ -402,6 +406,11 @@ export function assign_employee(
     const add = normalizeEmployeeIds(payload.add);
     nextIds = [...new Set([...current.filter((id) => !remove.has(id)), ...add])];
   }
+
+  // Reassigning never detaches the schedule from the account that created it:
+  // it stays visible on the creator's own calendar no matter who else is
+  // added or removed.
+  if (!nextIds.includes(meeting.created_by)) nextIds.push(meeting.created_by);
 
   if (nextIds.length === 0) {
     throw new SchedulingError('A meeting must keep at least one assigned employee');

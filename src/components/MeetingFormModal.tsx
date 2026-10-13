@@ -162,10 +162,6 @@ export const MeetingFormModal: React.FC<MeetingFormModalProps> = ({
       setFormError('Please choose a meeting time');
       return;
     }
-    if (selectedEmployees.length === 0) {
-      setFormError('Select at least one employee to attend the meeting');
-      return;
-    }
     if (reminderOffsets.length === 0) {
       setFormError('Select at least one reminder time');
       return;
@@ -174,6 +170,8 @@ export const MeetingFormModal: React.FC<MeetingFormModalProps> = ({
       setFormError('End time must be after the start time');
       return;
     }
+    // No employee picked is fine: the meeting is always saved to YOUR account
+    // (the server attaches the signed-in user), with or without extra attendees.
 
     setSubmitting(true);
     try {
@@ -370,7 +368,7 @@ export const MeetingFormModal: React.FC<MeetingFormModalProps> = ({
 
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
-              Employees attending / handling *
+              Employees attending / handling <span className="font-normal text-slate-400 dark:text-slate-500">(optional — saved to your account even if nobody else is picked)</span>
             </label>
 
             {selectedEmployeeRecords.length > 0 && (

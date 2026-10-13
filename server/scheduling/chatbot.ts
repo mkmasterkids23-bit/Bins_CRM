@@ -125,6 +125,20 @@ export function detectIntent(message: string): SchedulingIntent {
   )
     return 'create_meeting';
 
+  // Asking about SOMEONE'S calendar: "Sarah's schedule", "meetings for Sarah",
+  // "what meetings does Sarah have", "show me Sarah's calendar". Resolution of
+  // the name and the permission check both happen in the service layer, so an
+  // employee asking about a colleague is refused with a 403 rather than being
+  // silently shown someone else's bookings.
+  if (
+    /(?:'s|’s)\s+(?:schedule|calendar|meetings?|appointments?)\b/.test(q) ||
+    /\b(?:schedule|calendar|meetings|appointments)\s+(?:of|for)\s+\S/.test(q) ||
+    /\bwhat\s+(?:meetings|appointments)\s+does\s+\S/.test(q) ||
+    /\bshow\s+(?:me\s+)?\S+\s+(?:schedule|calendar)\b/.test(q)
+  ) {
+    return 'employee_schedule';
+  }
+
   // A request to actually LIST clients goes to the CRM path; the scheduling
   // fallback only answers "which clients am I handling" (meeting history).
   if (/\b(list|show|which|who are|tell me)\b/.test(q) && /\b(my )?(clients?|leads?)\b/.test(q))
@@ -446,6 +460,56 @@ function handleMyClients(actor: SchedulingActor): ChatbotReply {
     intent: 'my_clients',
     meetingIds: [],
     mutated: false,
+  };
+}
+
+/**
+ * ACTION: employee_schedule
+ *
+ * "Show me Sarah's schedule" / "what meetings does Employee 2 have tomorrow".
+ * The name is resolved to a real user id (never a display name), then
+ * get_employee_schedule applies the permission rule: admins may read anyone's
+ * calendar, employees only their own. A refusal is surfaced verbatim so the
+ * chatbot never pretends it showed something it did not.
+ */
+function handleEmployeeSchedule(actor: SchedulingActor, message: string): ChatbotReply {
+  const wantedDate = extractDate(message);
+  const from = wantedDate ?? todayLocalIso();
+  const to = wantedDate ?? shiftIsoDate(todayLocalIso(), 30);
+
+  const mentioned = resolveEmployeeIds(message);
+
+  // No colleague named -> the caller is asking about their own calendar.
+  const targetId = mentioned.length === 0 ? actor.id : mentioned[0];
+
+  if (mentioned.length > 1) {
+    return {
+      reply:
+        'Please ask about one employee at a time, e.g. "Show me Sarah\'s schedule".',
+      intent: 'employee_schedule',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  // Throws a 403 when an employee asks about anybody but themselves.
+  const { employee, meetings } = get_employee_schedule(actor, targetId, {
+    from,
+    to,
+    includeCancelled: false,
+  });
+
+  const header =
+    targetId === actor.id
+      ? `Your schedule${wantedDate ? ` for ${formatStampLabel(wantedDate, '')}` : ' (next 30 days)'}:`
+      : `${employee.name}'s schedule${wantedDate ? ` for ${formatStampLabel(wantedDate, '')}` : ' (next 30 days)'}:`;
+
+  return {
+    reply: describeMeetings(meetings, header),
+    intent: 'employee_schedule',
+    meetingIds: meetings.map((m) => m.id),
+    mutated: false,
+    meetings,
   };
 }
 
@@ -1045,6 +1109,8 @@ export async function handleSchedulingMessage(
         return handleMyClients(actor);
       case 'my_meeting_by_id':
         return handleMeetingById(actor, text);
+      case 'employee_schedule':
+        return handleEmployeeSchedule(actor, text);
       case 'create_meeting':
         return handleCreateMeeting(actor, text);
       case 'reschedule_meeting':

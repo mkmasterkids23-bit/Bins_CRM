@@ -61,6 +61,8 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
   const [employees, setEmployees] = useState<MeetingAssignee[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
+  const userId = user?.id ?? null;
 
   const [anchorDate, setAnchorDate] = useState(todayIso());
   const [selectedDate, setSelectedDate] = useState(todayIso());
@@ -99,11 +101,21 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
     try {
       const { from, to } = rangeForView();
       const params = new URLSearchParams({ from, to });
-      if (isAdmin && employeeFilter !== 'all') params.set('employeeId', employeeFilter);
+
+      // The employee filter ONLY narrows what the server returns for this
+      // request. It is a query parameter on a read - it never writes, moves or
+      // deletes anything, so changing it can never cause data loss.
+      // 'mine' resolves to the signed-in admin's own user id (never a name).
+      if (isAdmin && employeeFilter !== 'all') {
+        const targetId = employeeFilter === 'mine' ? userId : Number(employeeFilter);
+        if (targetId) params.set('employeeId', String(targetId));
+      }
 
       const res = await authFetch(`/api/scheduling/meetings?${params.toString()}`);
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
+        // Keep whatever was already on screen rather than blanking the calendar;
+        // a failed read must never look like the data was deleted.
         setLoadError(data.error || 'Failed to load meetings');
         return;
       }
@@ -117,18 +129,23 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
     } finally {
       setLoading(false);
     }
-  }, [authFetch, isAdmin, employeeFilter, rangeForView, showCancelled]);
+  }, [authFetch, isAdmin, employeeFilter, userId, rangeForView, showCancelled]);
 
   const fetchOptions = useCallback(async () => {
     try {
       const res = await authFetch('/api/scheduling/options');
-      if (res.ok) {
-        const data = await res.json();
-        setClients(data.clients || []);
-        setEmployees(data.employees || []);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setOptionsError(data.error || 'Failed to load the employee and client pickers');
+        return;
       }
-    } catch (err) {
+      const data = await res.json();
+      setClients(data.clients || []);
+      setEmployees(data.employees || []);
+      setOptionsError(null);
+    } catch (err: any) {
       console.error('Failed to load scheduling options:', err);
+      setOptionsError(err.message || 'Failed to load the employee and client pickers');
     }
   }, [authFetch]);
 
@@ -153,6 +170,7 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
   useEffect(() => {
     if (
       employeeFilter !== 'all' &&
+      employeeFilter !== 'mine' &&
       !employees.some((employee) => String(employee.id) === employeeFilter)
     ) {
       setEmployeeFilter('all');
@@ -215,6 +233,7 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
               className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:border-indigo-500 focus:outline-none"
             >
               <option value="all">All employees</option>
+              <option value="mine">My schedules</option>
               {employees.map((emp) => (
                 <option key={emp.id} value={emp.id}>
                   {emp.name}
@@ -538,9 +557,9 @@ const DayPanel: React.FC<DayPanelProps> = ({
       {meetings.length === 0 ? (
         <div className="py-8 text-center">
           <CalendarCheck className="mx-auto h-6 w-6 text-slate-300" />
-          <p className="mt-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">No meetings</p>
+          <p className="mt-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">No meetings for this day</p>
           <p className="text-[11px] text-slate-400 dark:text-slate-500">
-            'Click + to schedule one.'
+            Click + to schedule one — it will be saved to your account.
           </p>
         </div>
       ) : (

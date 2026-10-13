@@ -1,0 +1,38 @@
+import fs from 'fs';
+import { api, check, results, DATE } from './sched-helper.mjs';
+let emp1Meeting, emp1Solo, emp2Meeting, adminMeeting;
+try {
+  let r = await api('emp1', 'POST', '/api/scheduling/meetings', { title: 'T-EMP1 shared', meetingDate: DATE, startTime: '10:00', employeeIds: [3] });
+  check('emp1 create w/ assignee -> 200 + creator attached', r.status === 200 && r.data.meeting?.created_by === 2 && r.data.meeting?.employee_ids?.includes(2), `status=${r.status} ids=${JSON.stringify(r.data.meeting?.employee_ids)} err=${r.data.error || ''}`);
+  emp1Meeting = r.data.meeting;
+  r = await api('emp1', 'POST', '/api/scheduling/meetings', { title: 'T-EMP1 solo (no assignee)', meetingDate: DATE, startTime: '11:00', employeeIds: [] });
+  check('emp1 create w/o assignee -> saved to creator', r.status === 200 && r.data.meeting?.created_by === 2 && r.data.meeting?.employee_ids?.includes(2), `status=${r.status} err=${r.data.error || ''}`);
+  emp1Solo = r.data.meeting;
+  r = await api('emp2', 'POST', '/api/scheduling/meetings', { title: 'T-EMP2 own', meetingDate: DATE, startTime: '12:00', employeeIds: [] });
+  check('emp2 create solo -> saved to emp2', r.status === 200 && r.data.meeting?.created_by === 3, `status=${r.status} err=${r.data.error || ''}`);
+  emp2Meeting = r.data.meeting;
+  r = await api('admin1', 'POST', '/api/scheduling/meetings', { title: 'T-ADMIN1', meetingDate: DATE, startTime: '13:00', employeeIds: [2] });
+  check('admin1 create -> 200', r.status === 200 && !!r.data.meeting?.id, `status=${r.status} err=${r.data.error || ''}`);
+  adminMeeting = r.data.meeting;
+  r = await api('emp2', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30');
+  const emp2Ids = (r.data.meetings || []).map(m => m.id);
+  check('emp2 list excludes emp1 solo meeting', !emp2Ids.includes(emp1Solo?.id), `emp2 sees ${emp2Ids.length}`);
+  r = await api('emp1', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30');
+  const emp1Ids = (r.data.meetings || []).map(m => m.id);
+  check('emp1 list includes own (persistence)', emp1Ids.includes(emp1Meeting?.id) && emp1Ids.includes(emp1Solo?.id), `emp1 sees ${emp1Ids.length}`);
+  const r2 = await api('emp1', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30');
+  check('refresh re-fetch identical (no loss)', JSON.stringify((r2.data.meetings || []).map(m => m.id).sort()) === JSON.stringify([...emp1Ids].sort()), '');
+  r = await api('admin1', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30');
+  const allIds = (r.data.meetings || []).map(m => m.id);
+  const rf = await api('admin1', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30&employeeId=2');
+  const fIds = (rf.data.meetings || []).map(m => m.id);
+  check('admin all sees everything', allIds.includes(emp1Solo?.id) && allIds.length >= fIds.length, `all=${allIds.length} filtered=${fIds.length}`);
+  check('admin employeeId=2 narrows display only', fIds.includes(emp1Solo?.id) && fIds.length <= allIds.length, `filtered=${fIds.length}`);
+  const rAfter = await api('admin1', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30');
+  check('filter did not delete/alter data', (rAfter.data.meetings || []).length === allIds.length, `before=${allIds.length} after=${(rAfter.data.meetings || []).length}`);
+  r = await api('admin2', 'GET', '/api/scheduling/meetings?from=2026-11-01&to=2026-11-30');
+  check('admin2 sees all schedules', (r.data.meetings || []).some(m => m.id === emp1Solo?.id), `admin2 sees ${(r.data.meetings || []).length}`);
+  fs.writeFileSync('scratch/sched-ids.json', JSON.stringify({ emp1Meeting, emp1Solo, emp2Meeting, adminMeeting }));
+} catch (e) { check('part1 harness error', false, String(e?.message || e)); }
+const fails = results.filter(x => !x.ok);
+console.log(`PART1: ${results.length - fails.length}/${results.length} passed`);
