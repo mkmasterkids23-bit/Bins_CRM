@@ -70,7 +70,6 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
 
   // Admin-only employee filter (view any employee's schedule).
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
-  const [showCancelled, setShowCancelled] = useState(true);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingMeeting, setEditingMeeting] = useState<Meeting | null>(null);
@@ -121,15 +120,16 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
       }
 
       const data = await res.json();
-      const all: Meeting[] = data.meetings || [];
-      setMeetings(showCancelled ? all : all.filter((m) => m.status !== 'cancelled'));
+      // Cancelled meetings are never shown in the schedule views.
+      const all: Meeting[] = (data.meetings || []).filter((m: Meeting) => m.status !== 'cancelled');
+      setMeetings(all);
       setLoadError(null);
     } catch (err: any) {
       setLoadError(err.message || 'Failed to load meetings');
     } finally {
       setLoading(false);
     }
-  }, [authFetch, isAdmin, employeeFilter, userId, rangeForView, showCancelled]);
+  }, [authFetch, isAdmin, employeeFilter, userId, rangeForView]);
 
   const fetchOptions = useCallback(async () => {
     try {
@@ -306,16 +306,6 @@ export const SchedulePage: React.FC<SchedulePageProps> = ({ onNavigate }) => {
               : formatMonthLabel(anchorDate)}
           </h2>
         </div>
-
-        <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-          <input
-            type="checkbox"
-            checked={showCancelled}
-            onChange={(e) => setShowCancelled(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-600 text-indigo-600 dark:text-indigo-400 focus:ring-indigo-500"
-          />
-          Show cancelled
-        </label>
       </div>
 
       {loading ? (
