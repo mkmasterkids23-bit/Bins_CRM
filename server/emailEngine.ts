@@ -250,12 +250,11 @@ async function deliverAdminNotification(
 }
 
 /**
- * Builds and dispatches a short internal notification to the CEO / admin
- * whenever a client submits the intake form. The message is always recorded in
- * `email_logs` (surfaced on the Email Workflows Outbox) and, when SMTP is
- * configured in .env, is also delivered for real to the CEO / admin inbox
- * (mkmasterkids23@gmail.com by default). Never throws: a failed notification
- * must not block form submission.
+ * Creates an in-CRM (bell) notification for every admin whenever a client
+ * submits the intake form. No email is sent — admins see it in the CRM
+ * notification center. Also recorded in `email_logs` (Outbox) as
+ * 'crm only' so there is an audit trail. Never throws: a failed
+ * notification must not block form submission.
  */
 export function sendAdminSubmissionNotification(
   lead: AdminNotificationLead,
@@ -340,26 +339,34 @@ export function sendAdminSubmissionNotification(
 
     const body = lines.join('\n');
 
-    // 1. Always record the notification in the CRM Outbox first, so it stays
-    //    visible even if the SMTP round-trip fails afterwards.
-    const smtp = getSmtpConfig();
-    const logRes = runQuery(
+    // 1. In-CRM bell notification for EVERY admin — no email is sent.
+    //    One row per admin in `notifications` so each admin's bell lights up.
+    const shortMsg = `New client form: ${lead.name}${lead.company ? ` (${lead.company})` : ''} — #${lead.id}`;
+    try {
+      const admins = queryAll<{ id: number }>(
+        `SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC`
+      );
+      for (const admin of admins) {
+        try {
+          runQuery(
+            `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
+             VALUES (?, ?, ?, 0, datetime('now'))`,
+            [admin.id, lead.id, shortMsg]
+          );
+        } catch {
+          // One admin's bell failing must not block the others.
+        }
+      }
+    } catch {
+      // Notification lookup failing must never block form submission.
+    }
+
+    // 2. Audit trail in the CRM Outbox (status 'crm only' — never emailed).
+    runQuery(
       `INSERT INTO email_logs (lead_id, workflow_id, recipient_email, recipient_name, subject, body, status, sent_at)
        VALUES (?, NULL, ?, ?, ?, ?, ?, datetime('now'))`,
-      [lead.id, recipient, 'CEO / Admin', subject, body, smtp ? 'queued' : 'outbox only']
+      [lead.id, recipient, 'CEO / Admin', subject, body, 'crm only']
     );
-
-    // 2. Fire-and-forget real delivery to the CEO / admin inbox. Deliberately
-    //    not awaited: the client's form response must never wait on SMTP.
-    if (smtp) {
-      void deliverAdminNotification(smtp, {
-        logId: logRes.lastInsertRowid,
-        to: recipient,
-        replyTo: lead.email,
-        subject,
-        body,
-      });
-    }
   } catch (err) {
     console.error('Error sending admin submission notification:', err);
   }
