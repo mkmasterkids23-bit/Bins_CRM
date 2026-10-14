@@ -1,0 +1,43 @@
+Only add tasks a person adds: stop the CRM creating them behind your back
+
+The task list was filling up with "Initial Outreach: Contact …" work nobody
+asked for. automationEngine.ts fired on lead intake and on four stage
+transitions, and it was reachable from places people do not think of as
+"adding a task": the public intake form, the Google Sheets auto-sync (which
+runs on every server start), bulk lead updates and ordinary status edits. A
+single Sheet sync could add a task per lead.
+
+What changed:
+
+* server/automationEngine.ts — runAutomationsForEvent is now a no-op. The call
+  sites are deliberately left in place so re-enabling is a one-file revert.
+* server/db.ts — the five default rules now seed DISABLED. They used to seed
+  active, so every cold start (including production, where /tmp/crm.sqlite
+  starts empty) switched automation straight back on.
+* Rules were switched off in both stores; an admin can still flip one on from
+  the Automations page, which is a deliberate human action.
+* server.ts — the AI meeting summarizer no longer inserts the action items it
+  extracts. It still writes the summary and takeaways to the deal log and
+  returns the items as suggestions.
+
+All43 Supabase tasks and44 local ones were deleted (backed up first to
+scratch/*.before-autotask-*.sqlite and scratch/*-tasks-backup-*.json). Leads,
+contacts, meetings, users, activity_log and automation_logs are untouched.
+
+Also fixed, found while verifying the chatbot against the new empty board: the
+CRM chatbot answered completion and specific-date questions with pipeline
+figures. "What did I complete recently?", "is the Acme follow-up done?" and
+"what is due on 2026-11-05?" all fell through to the deals path because the
+task gate only recognised task nouns. buildTaskAnswer now also recognises
+completion, bare "due" and specific dates, answers a question that names a
+task about that task, and still leaves genuine deal questions on the leads
+path. AIMeetingModal.tsx was sending `notes` where the server expects
+`notesText`, so that modal never worked; fixed, and its "Automatically Added
+to Pipeline" wording replaced now that nothing is added automatically.
+
+Verified locally: autotask-verify 27/27 (intake, inquiry, all four stage
+transitions, the Sheet sync and a cold start create no tasks; a manually
+created task keeps its lead/due/priority/owner, goes Pending -> In Progress ->
+Completed, is mirrored to Supabase and removed with it), tasks-suite 83/83,
+tasks-sync 24/24, resilience 9/9, chatbot routing probe 11/11,
+tsc --noEmit and vite build clean.

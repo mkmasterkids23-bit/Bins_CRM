@@ -1086,7 +1086,14 @@ function initSchemaAndSeed(db: Database) {
     console.error('Error reconciling canonical login accounts:', e);
   }
 
-  // Ensure default automation rules exist
+  // Ensure default automation rules exist.
+  // NOTE: these seed DISABLED (is_active = 0). The engine that acted on them
+  // created tasks automatically on lead intake and stage changes, and those
+  // tasks were indistinguishable from work a person assigned. Tasks are added
+  // by people now, so nothing is seeded as switched-on — a fresh database (or
+  // a production cold start, where /tmp/crm.sqlite starts empty) must not turn
+  // automation back on by itself. An admin can still flip a rule on from the
+  // Automations page; that is a deliberate human action.
   try {
     const autoCountRes = db.exec('SELECT COUNT(*) FROM automation_rules;');
     const autoCount = Number(autoCountRes[0]?.values[0]?.[0] || 0);
@@ -1094,11 +1101,11 @@ function initSchemaAndSeed(db: Database) {
     if (autoCount === 0) {
       db.run(`
         INSERT INTO automation_rules (id, name, trigger_event, action_type, description, is_active) VALUES
-        (1, 'New Lead Follow-up Automation', 'lead_created', 'create_task_and_log', 'Automatically creates a follow-up task due in 24 hours and logs intake activity whenever a lead arrives via Website Inquiry or Google Sheets.', 1),
-        (2, 'Stage Transition: Contacted', 'status_contacted', 'create_task_and_log', 'Schedules qualification recap task and logs timeline transition when a lead moves to Contacted.', 1),
-        (3, 'Stage Transition: Demo Scheduled', 'status_demo_scheduled', 'create_task_and_log', 'Creates demo environment preparation task and notifies assigned rep when a demo is booked.', 1),
-        (4, 'Stage Transition: Negotiation', 'status_negotiation', 'create_task_and_log', 'Creates proposal and contract review task for the sales team.', 1),
-        (5, 'Deal Won: Customer Success Kickoff', 'status_closed_won', 'create_task_and_log', 'Generates customer success onboarding task and logs celebration milestone.', 1);
+        (1, 'New Lead Follow-up Automation', 'lead_created', 'create_task_and_log', 'Disabled: would create a follow-up task due in 24 hours whenever a lead arrives via Website Inquiry or Google Sheets.', 0),
+        (2, 'Stage Transition: Contacted', 'status_contacted', 'create_task_and_log', 'Disabled: would create a qualification recap task when a lead moves to Contacted.', 0),
+        (3, 'Stage Transition: Demo Scheduled', 'status_demo_scheduled', 'create_task_and_log', 'Disabled: would create a demo preparation task when a demo is booked.', 0),
+        (4, 'Stage Transition: Negotiation', 'status_negotiation', 'create_task_and_log', 'Disabled: would create a proposal and contract review task.', 0),
+        (5, 'Deal Won: Customer Success Kickoff', 'status_closed_won', 'create_task_and_log', 'Disabled: would create a customer success onboarding task when a deal is won.', 0);
       `);
 
       db.run(`

@@ -38,7 +38,7 @@ export const AIMeetingModal: React.FC<AIMeetingModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           leadId,
-          notes: notesText,
+          notesText,
         }),
       });
 
@@ -80,7 +80,7 @@ export const AIMeetingModal: React.FC<AIMeetingModalProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-white">AI Meeting Summarizer & Task Extractor</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Turn unstructured call transcripts and notes into structured briefings and CRM tasks
+                Turn unstructured call transcripts and notes into a structured briefing on the deal log
               </p>
             </div>
           </div>
@@ -162,26 +162,29 @@ export const AIMeetingModal: React.FC<AIMeetingModalProps> = ({
                 </ul>
               </div>
 
-              {/* Auto-extracted and created tasks */}
-              <div className="rounded-xl border border-purple-100 bg-purple-50/30 p-4 space-y-2">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-[11px] font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300 flex items-center gap-1.5">
-                    <ListChecks className="h-3.5 w-3.5" />
-                    <span>Auto-Extracted CRM Tasks</span>
-                  </h4>
-                  <span className="text-[10px] font-semibold text-purple-600 dark:text-purple-400">Automatically Added to Pipeline</span>
+              {/* Action items pulled out of the notes — suggestions only, never
+                  inserted into the task list. Someone has to add them. */}
+              {result.actionItems?.length > 0 && (
+                <div className="rounded-xl border border-purple-100 bg-purple-50/30 p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-[11px] font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300 flex items-center gap-1.5">
+                      <ListChecks className="h-3.5 w-3.5" />
+                      <span>Suggested Next Steps</span>
+                    </h4>
+                    <span className="text-[10px] font-semibold text-purple-600 dark:text-purple-400">Not added to your tasks</span>
+                  </div>
+                  <div className="space-y-2 pt-1">
+                    {result.actionItems.map((item: any, idx: number) => (
+                      <div key={idx} className="flex items-center justify-between rounded-lg bg-white dark:bg-slate-900 p-2.5 text-xs border border-purple-100 shadow-2xs">
+                        <span className="font-medium text-slate-800 dark:text-slate-100">{item.title}</span>
+                        <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                          {item.dueDate ? `Due: ${item.dueDate}` : 'No date'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-                <div className="space-y-2 pt-1">
-                  {result.nextSteps?.map((ns: any, idx: number) => (
-                    <div key={idx} className="flex items-center justify-between rounded-lg bg-white dark:bg-slate-900 p-2.5 text-xs border border-purple-100 shadow-2xs">
-                      <span className="font-medium text-slate-800 dark:text-slate-100">{ns.task}</span>
-                      <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                        Due: {ns.dueDate}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              )}
 
               <div className="flex justify-end pt-3">
                 <button

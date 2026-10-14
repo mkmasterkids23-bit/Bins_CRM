@@ -4202,21 +4202,12 @@ export async function createApp() {
         [leadId, user.id, formattedNote, summaryResult.sentiment, summaryResult.summary]
       );
 
-      // Auto-create extracted tasks in the tasks table!
-      const createdTasks: any[] = [];
-      for (const item of summaryResult.actionItems) {
-        const taskInsert = runQuery(
-          `INSERT INTO tasks (lead_id, title, due_date, status, priority, assigned_to)
-           VALUES (?, ?, ?, 'pending', ?, ?)`,
-          [leadId, item.title, item.dueDate || new Date(Date.now() + 86400000).toISOString().split('T')[0], item.priority || 'medium', user.id]
-        );
-        createdTasks.push({
-          id: taskInsert.lastInsertRowid,
-          title: item.title,
-          due_date: item.dueDate,
-          priority: item.priority,
-        });
-      }
+      // The meeting summary still lands in the lead's deal log, but the action
+      // items it extracts are NOT written to `tasks` any more. Auto-created
+      // tasks are indistinguishable from work someone assigned on purpose, and
+      // this CRM now only shows tasks a person actually added. The extracted
+      // items come back as `actionItems` so the caller can add the ones they
+      // want from the Tasks screen.
 
       // Update lead updated_at
       runQuery(`UPDATE leads SET updated_at = datetime('now') WHERE id = ?`, [leadId]);
@@ -4228,7 +4219,8 @@ export async function createApp() {
         sentimentReason: summaryResult.sentimentReason,
         keyPoints: summaryResult.keyPoints,
         actionItems: summaryResult.actionItems,
-        createdTasks,
+        // Kept as an empty array for older callers; nothing is auto-created.
+        createdTasks: [],
       });
     } catch (err: any) {
       console.error('Error summarizing meeting:', err);

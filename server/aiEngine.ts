@@ -478,10 +478,58 @@ function buildTaskAnswer(
   tasks: any[]
 ): { answer: string; matchedLeadIds: number[] } | null {
   const q = userQuery.toLowerCase();
-  const isTaskQuery =
-    /\b(tasks?|todos?|to-dos?|action items?|deadlines?|due dates?|priorit(?:y|ies)|follow-?ups?)\b/.test(q) ||
+
+  // Is this question about tasks at all?
+  //
+  // The gate has to be wide enough to catch questions with no task noun in
+  // them — "what did I finish?", "is the Acme follow-up done?", "what is due
+  // on 2026-11-05?" — because letting those fall through to the deals path
+  // answers them with pipeline numbers, which is worse than useless. It stays
+  // narrow enough that a genuine question about a deal still reaches the lead
+  // path: "which deals are due to close this week" is not a task question.
+  const mentionsTaskNoun =
+    /\b(tasks?|todos?|to-dos?|action items?|deadlines?|due dates?|priorit(?:y|ies)|follow-?\s?ups?)\b/.test(q);
+  const mentionsTaskWindow =
     /\b(overdue|past due|due today|due tomorrow|due this week)\b/.test(q);
-  if (!isTaskQuery) return null;
+  const aboutDeals =
+    /\b(deals?|opportunit(?:y|ies)|pipeline|accounts?|clients?|companies|revenue|sales)\b/.test(q);
+  const mentionsDue = /\bdue\b/.test(q) && !(aboutDeals && !mentionsTaskNoun);
+  const mentionsCompletion =
+    /\b(complete|completed|completing|finish|finished|done|doing)\b/.test(q) &&
+    (/\b(i|my|me|we|our)\b/.test(q) || mentionsTaskNoun);
+
+  // Naming a task counts as a task question on its own: someone quoting a
+  // title ("is the '…SOC2 follow up' done?") is asking about that row, even
+  // when the sentence carries none of the keywords above. Broad listing
+  // questions ("which of my tasks are high priority") skip this so they keep
+  // their bucket behaviour.
+  const STOPWORDS = new Set([
+    'with', 'about', 'from', 'that', 'this', 'have', 'what', 'when', 'where', 'tell', 'give',
+    'list', 'show', 'your', 'been', 'them', 'they', 'will', 'should', 'would', 'could', 'there',
+    'then', 'than', 'into', 'over', 'task', 'tasks', 'todo', 'todos', 'done', 'finish', 'finished',
+    'complete', 'completed', 'open', 'still', 'just', 'any', 'get', 'got', 'was', 'were', 'for',
+  ]);
+  const significantWords = (title: string) =>
+    String(title).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3 && !STOPWORDS.has(w));
+  const isBroadList = /\b(all|every|each|list|which|what)\b[^.?!]*\b(tasks?|todos?|follow-?\s?ups?)\b/.test(q);
+  const namedMatches = isBroadList
+    ? []
+    : tasks.filter((t) => {
+        const words = significantWords(t.title);
+        if (!words.length) return false;
+        const hits = words.filter((w) => q.includes(w));
+        return hits.length >= 2 || (hits.length >= 1 && words.some((w) => w.length >= 6 && q.includes(w)));
+      });
+
+  if (
+    !mentionsTaskNoun &&
+    !mentionsTaskWindow &&
+    !mentionsDue &&
+    !mentionsCompletion &&
+    namedMatches.length === 0
+  ) {
+    return null;
+  }
 
   // UTC calendar date — the same clock SQLite's date('now') uses for the
   // overdue filter, so the chatbot and the board always agree.
@@ -496,10 +544,63 @@ function buildTaskAnswer(
   const open = tasks.filter((t) => t.status !== 'completed');
   const isOverdue = (t: any) => t.status !== 'completed' && t.due_date < today;
 
+  const byDue = (a: any, b: any) =>
+    String(a.due_date).localeCompare(String(b.due_date)) ||
+    String(b.priority).padStart(1, 'x').localeCompare(String(a.priority).padStart(1, 'x'));
+
+  const describe = (t: any) => {
+    const bits = [`due ${t.due_date}`];
+    if (t.status === 'completed') {
+      bits.push(t.completed_at ? `completed ${String(t.completed_at).slice(0, 10)}` : 'completed');
+    } else if (t.status === 'in_progress') {
+      bits.push('in progress');
+    }
+    bits.push(`${t.priority} priority`);
+    if (t.lead_name) bits.push(`deal: ${t.lead_name}`);
+    if (t.assigned_to_name) bits.push(t.assigned_to_name);
+    return `- ${t.title} (${bits.join(' | ')})`;
+  };
+
+  const counts = {
+    open: open.length,
+    inProgress: tasks.filter((t) => t.status === 'in_progress').length,
+    completed: tasks.filter((t) => t.status === 'completed').length,
+    overdue: tasks.filter(isOverdue).length,
+  };
+  const footer =
+    `Totals — open: ${counts.open}, in progress: ${counts.inProgress}, ` +
+    `completed: ${counts.completed}, overdue: ${counts.overdue}.`;
+
+  const respond = (header: string, list: any[]) => ({
+    answer: [header, ...[...list].sort(byDue).map(describe), '', footer].filter((s) => s !== '').join('\n'),
+    matchedLeadIds: [...new Set(list.map((t) => t.lead_id).filter((id: any) => id != null))],
+  });
+
+  // A question that names a specific task ("is the Acme SOC2 follow-up done?")
+  // gets an answer about that task, not a dump of the whole board.
+  if (namedMatches.length > 0 && namedMatches.length <= 5) {
+    const named = namedMatches;
+    const outstanding = named.filter((t) => t.status !== 'completed');
+    const header = mentionsCompletion
+      ? outstanding.length === 0
+        ? `Yes — ${named.length === 1 ? 'that task is' : 'all of those are'} completed.`
+        : `No — ${
+            named.length === 1
+              ? `that task is still ${String(named[0].status).replace('_', ' ')}`
+              : `${outstanding.length} of the ${named.length} are still open`
+          }.`
+      : `Here is what I have on ${named.length === 1 ? 'that task' : 'those tasks'}:`;
+    return respond(header, named);
+  }
+
   let list: any[];
   let bucket: string;
 
-  if (/\b(overdue|past due|late|behind schedule|missed)\b/.test(q)) {
+  const specificDate = q.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+  if (specificDate) {
+    list = tasks.filter((t) => String(t.due_date) === specificDate[1]);
+    bucket = `due on ${specificDate[1]}`;
+  } else if (/\b(overdue|past due|late|behind schedule|missed)\b/.test(q)) {
     list = tasks.filter(isOverdue);
     bucket = 'overdue';
   } else if (/\btomorrow\b/.test(q)) {
@@ -533,38 +634,12 @@ function buildTaskAnswer(
     bucket += ` with ${wantedPriority} priority`;
   }
 
-  const counts = {
-    open: open.length,
-    inProgress: tasks.filter((t) => t.status === 'in_progress').length,
-    completed: tasks.filter((t) => t.status === 'completed').length,
-    overdue: tasks.filter(isOverdue).length,
-  };
-
   const header =
     list.length === 0
       ? `You have no tasks ${bucket}.`
       : `You have ${list.length} task${list.length === 1 ? '' : 's'} ${bucket}:`;
 
-  const lines = [...list]
-    .sort((a, b) => String(a.due_date).localeCompare(String(b.due_date)) || String(b.priority).padStart(1, 'x').localeCompare(String(a.priority).padStart(1, 'x')))
-    .map((t) => {
-      const due = t.status === 'completed' && t.completed_at
-        ? `done ${String(t.completed_at).slice(0, 10)}`
-        : `due ${t.due_date}`;
-      const bits = [due, `${t.priority} priority`];
-      if (t.lead_name) bits.push(`deal: ${t.lead_name}`);
-      if (t.assigned_to_name) bits.push(t.assigned_to_name);
-      return `- ${t.title} (${bits.join(' | ')})`;
-    });
-
-  const footer =
-    `Totals — open: ${counts.open}, in progress: ${counts.inProgress}, ` +
-    `completed: ${counts.completed}, overdue: ${counts.overdue}.`;
-
-  return {
-    answer: [header, ...lines, '', footer].filter((s) => s !== '').join('\n'),
-    matchedLeadIds: [...new Set(list.map((t) => t.lead_id).filter((id) => id != null))],
-  };
+  return respond(header, list);
 }
 
 export async function naturalLanguageCRMQuery(

@@ -20,6 +20,12 @@ const T_NEW = `SYNC-NEW-${RUN}`;
 const T_ADV = `SYNC-ADV-${RUN}`;
 const T_AMB = `SYNC-AMB-${RUN}`;
 const T_DEL = `SYNC-DEL-${RUN}`;
+// S2-S3 seed their own row to pull. They used to lean on the CRM's standing
+// imported task set, but that set is deliberately empty now that tasks are
+// created by people only — so the pull is proven with a fixture instead of
+// with whatever happens to be in the database.
+const T_PULL = `SYNC-PULL-${RUN}`;
+const PULL_DUE = '2026-11-30';
 
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -67,13 +73,22 @@ try {
   check('S1 login works with the documented credentials', Boolean(token), `status=${login.status}`);
 
   // ---- S2: pull into an empty instance ------------------------------------
+  // Seed one row straight into Supabase (exactly as another instance would
+  // leave it) and prove this instance imports it.
+  const pullInsert = `INSERT INTO public.tasks (id, title, due_date, status, priority, assigned_to, created_at)
+     VALUES (gen_random_uuid(), $1, $2::date, 'pending', 'medium', COALESCE(
+       (SELECT COALESCE(auth_user_id, id) FROM public.users WHERE lower(email)='admin@gmail.com' LIMIT 1),
+       (SELECT id FROM public.users LIMIT 1)), now())`;
+  await sql.query(pullInsert, [T_PULL, PULL_DUE]);
+
   const before = await api('GET', '/api/tasks?status=all');
   const pulled = before.data?.tasks || [];
   const remoteTotal = Number((await sql.query('SELECT COUNT(*)::int AS c FROM public.tasks')).rows[0].c);
+  const pullRow = pulled.find((t) => t.title === T_PULL);
   check(
     'S2 pull imports the Supabase task set into an empty local database',
-    pulled.length > 0 && pulled.length === remoteTotal,
-    `local=${pulled.length} remote=${remoteTotal}`
+    Boolean(pullRow) && pulled.length === remoteTotal,
+    `local=${pulled.length} remote=${remoteTotal} fixtureArrived=${Boolean(pullRow)}`
   );
   check(
     'S2b counts accompany the list',
@@ -271,11 +286,18 @@ try {
   // them deliberately before asserting that nothing of this run survives.
   await sql.query('DELETE FROM public.tasks WHERE title = $1', [T_AMB]);
   await api('DELETE', `/api/tasks/${ambCreated.data?.task?.id}`).catch(() => {});
+  // Drop the S2 pull fixture too, so this run leaves nothing behind in
+  // Supabase. Its local copy is intentionally NOT asserted here: when the
+  // pull comes back with zero rows the sync skips delete propagation on
+  // purpose (server/tasksSync.ts), because an empty read can never prove
+  // every row was deleted — it may just be a bad read. S11b covers the
+  // propagation case that can actually be proven, with rows still present.
+  await sql.query('DELETE FROM public.tasks WHERE title = $1', [T_PULL]);
   const leftovers = await residue();
   check('S12 no SYNC- test rows left behind in Supabase', leftovers.length === 0, JSON.stringify(leftovers));
 } finally {
   // Guaranteed cleanup even if an assertion above threw.
-  for (const t of [T_NEW, T_ADV, T_AMB, T_DEL]) {
+  for (const t of [T_NEW, T_ADV, T_AMB, T_DEL, T_PULL]) {
     try {
       await sql.query('DELETE FROM public.tasks WHERE title = $1', [t]);
     } catch (e) {
