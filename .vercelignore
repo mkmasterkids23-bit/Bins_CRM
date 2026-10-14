@@ -8,3 +8,16 @@ server_log.txt
 .git
 .vercel
 node_modules
+
+# Build output for the other product in this repo (not part of the CRM deploy).
+smartsite-platform/
+# Local verification harness + throwaway probes: never shipped.
+scratch/
+insforge/
+.kilo/
+dist/
+*.log
+gitdiff.txt
+lint-check.txt
+oauth-setup-out.txt
+*.pid

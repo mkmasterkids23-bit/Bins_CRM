@@ -30,6 +30,24 @@ export function supabasePersistenceEnabled(): boolean {
   );
 }
 
+/**
+ * Supabase's pooler always speaks TLS, so the pool forces it on. A Postgres
+ * listening on this machine (local development, or a self-hosted instance) has
+ * no TLS listener, and negotiating TLS against it fails the handshake outright.
+ * Only non-loopback hosts therefore require TLS; everything else keeps the
+ * previous behaviour.
+ */
+function requiresTls(connectionString: string): boolean {
+  let host: string;
+  try {
+    host = new URL(connectionString).hostname;
+  } catch {
+    return true; // unparseable DSN: keep the old, TLS-forcing behaviour
+  }
+  if (!host) return false; // unix-socket style DSN, no TLS to negotiate
+  return host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]';
+}
+
 export function getPool(): Pool {
   if (pool) return pool;
   const connectionString =
@@ -39,7 +57,7 @@ export function getPool(): Pool {
   }
   pool = new Pool({
     connectionString,
-    ssl: { rejectUnauthorized: false },
+    ssl: requiresTls(connectionString) ? { rejectUnauthorized: false } : false,
     connectionTimeoutMillis: 10000,
     idleTimeoutMillis: 30000,
     max: 5,

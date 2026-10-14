@@ -82,6 +82,7 @@ import {
   deleteSupabaseAssignmentRule,
   insertSupabaseLead,
 } from './server/supabaseStaffSync.js';
+import { mirrorMeetingToSupabase, syncSupabaseMeetingsToSqlite } from './server/meetingsSync.js';
 import { registerAnalyticsRoutes } from './server/analytics.js';
 import {
   getComplaintHistory,
@@ -6212,6 +6213,50 @@ export async function createApp() {
     }
   }
 
+  /**
+   * Async variant used by the meeting routes so they can await the Supabase
+   * round-trip (refresh before a read, mirror after a write) without losing the
+   * scheduling service's status codes. The await is required on Vercel: a
+   * fire-and-forget promise can be frozen the moment the response is sent.
+   */
+  async function handleSchedulingAsync(
+    res: Response,
+    fn: () => Promise<object> | object
+  ): Promise<void> {
+    try {
+      res.json({ success: true, ...(await fn()) });
+    } catch (err: any) {
+      const status = err instanceof SchedulingError ? err.status : 500;
+      if (status === 500) console.error('Scheduling API error:', err);
+      res.status(status).json({ error: err.message || 'Scheduling request failed' });
+    }
+  }
+
+  /**
+   * Pulls the authoritative meeting set from Supabase into the local database.
+   * Only performs work where Supabase is the source of truth (serverless); a
+   * local dev database is never overwritten. A Supabase hiccup is logged and
+   * ignored so scheduling keeps working from local data.
+   */
+  async function refreshMeetings(): Promise<void> {
+    if (!supabasePersistenceEnabled()) return;
+    try {
+      await syncSupabaseMeetingsToSqlite();
+    } catch (err: any) {
+      console.error('[Meetings] Supabase refresh failed:', err?.message || err);
+    }
+  }
+
+  /** Best-effort mirror of a just-written meeting (and its reminders) to Supabase. */
+  async function persistMeeting(meetingId: number | null | undefined): Promise<void> {
+    if (!meetingId || !supabasePersistenceEnabled()) return;
+    try {
+      await mirrorMeetingToSupabase(meetingId);
+    } catch (err: any) {
+      console.error('[Meetings] Supabase mirror failed:', err?.message || err);
+    }
+  }
+
   /** Reads an optional ISO date (YYYY-MM-DD) from the query string. */
   function queryDate(value: unknown): string | undefined {
     const raw = typeof value === 'string' ? value.trim() : '';
@@ -6220,9 +6265,10 @@ export async function createApp() {
   }
 
   // Picker data for the scheduling UI (clients + assignable employees).
-  app.get('/api/scheduling/options', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/scheduling/options', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
-    handleScheduling(res, () => ({
+    await refreshMeetings();
+    await handleSchedulingAsync(res, () => ({
       clients: list_schedulable_clients(user),
       employees: list_assignable_users(),
       today: todayLocalIso(),
@@ -6234,11 +6280,12 @@ export async function createApp() {
    * Employees always receive only their own assignments; admins may filter to a
    * single employee with ?employeeId=.
    */
-  app.get('/api/scheduling/meetings', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/scheduling/meetings', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const { from, to, employeeId, leadId, status } = req.query;
 
-    handleScheduling(res, () => ({
+    await refreshMeetings();
+    await handleSchedulingAsync(res, () => ({
       meetings: get_my_meetings(user, {
         from: queryDate(from),
         to: queryDate(to),
@@ -6250,11 +6297,12 @@ export async function createApp() {
   });
 
   // Convenience: today's and tomorrow's agenda for the signed-in user.
-  app.get('/api/scheduling/today', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/scheduling/today', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const today = todayLocalIso();
     const tomorrow = shiftIsoDate(today, 1);
-    handleScheduling(res, () => ({
+    await refreshMeetings();
+    await handleSchedulingAsync(res, () => ({
       date: today,
       meetings: get_my_meetings(user, { from: today, to: today }),
       tomorrow: get_my_meetings(user, { from: tomorrow, to: tomorrow }),
@@ -6262,33 +6310,37 @@ export async function createApp() {
   });
 
   // A single employee's schedule (admin may view anyone's; employees their own).
-  app.get('/api/scheduling/employees/:userId', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/scheduling/employees/:userId', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const targetId = Number(req.params.userId);
     const { from, to } = req.query;
 
-    handleScheduling(res, () =>
+    await refreshMeetings();
+    await handleSchedulingAsync(res, () =>
       get_employee_schedule(user, targetId, { from: queryDate(from), to: queryDate(to) })
     );
   });
 
   // Meeting history for one client/lead.
-  app.get('/api/scheduling/clients/:leadId', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/scheduling/clients/:leadId', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
-    handleScheduling(res, () => ({
+    await refreshMeetings();
+    await handleSchedulingAsync(res, () => ({
       meetings: get_client_meetings(user, Number(req.params.leadId)),
     }));
   });
 
   // Reminder centre: pending + delivered reminders for the caller.
-  app.get('/api/scheduling/reminders', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/scheduling/reminders', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const employeeId = req.query.employeeId ? Number(req.query.employeeId) : undefined;
-    handleScheduling(res, () => ({ reminders: list_reminders(user, { employeeId }) }));
+    await refreshMeetings();
+    await handleSchedulingAsync(res, () => ({ reminders: list_reminders(user, { employeeId }) }));
   });
 
-  // Create a meeting (admin only - enforced in the service).
-  app.post('/api/scheduling/meetings', authenticateToken, (req: Request, res: Response) => {
+  // Create a meeting. Any signed-in user may schedule, but the service always
+  // attaches the creator to the meeting, so it can never be orphaned.
+  app.post('/api/scheduling/meetings', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const {
       leadId, title, purpose, notes, location,
@@ -6296,8 +6348,9 @@ export async function createApp() {
       reminderOffsetsMinutes,
     } = req.body ?? {};
 
-    handleScheduling(res, () => ({
-      meeting: create_meeting(user, {
+    await refreshMeetings();
+    await handleSchedulingAsync(res, async () => {
+      const meeting = create_meeting(user, {
         leadId: leadId ? Number(leadId) : null,
         title,
         purpose,
@@ -6311,12 +6364,15 @@ export async function createApp() {
         reminderOffsetsMinutes: Array.isArray(reminderOffsetsMinutes)
           ? reminderOffsetsMinutes.map(Number)
           : undefined,
-      }),
-    }));
+      });
+      await persistMeeting(meeting.id);
+      return { meeting };
+    });
   });
 
-  // Edit / reschedule a meeting (admin only).
-  app.patch('/api/scheduling/meetings/:id', authenticateToken, (req: Request, res: Response) => {
+  // Edit / reschedule a meeting. Allowed for any admin, or for the employee who
+  // created it (the service re-checks ownership on every call).
+  app.patch('/api/scheduling/meetings/:id', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const meetingId = Number(req.params.id);
     const {
@@ -6325,8 +6381,9 @@ export async function createApp() {
       reminderOffsetsMinutes,
     } = req.body ?? {};
 
-    handleScheduling(res, () => ({
-      meeting: update_meeting(user, meetingId, {
+    await refreshMeetings();
+    await handleSchedulingAsync(res, async () => {
+      const meeting = update_meeting(user, meetingId, {
         leadId: leadId === undefined ? undefined : leadId ? Number(leadId) : null,
         title,
         purpose,
@@ -6341,41 +6398,63 @@ export async function createApp() {
         reminderOffsetsMinutes: Array.isArray(reminderOffsetsMinutes)
           ? reminderOffsetsMinutes.map(Number)
           : undefined,
-      }),
-    }));
+      });
+      await persistMeeting(meeting.id);
+      return { meeting };
+    });
   });
 
-  // Cancel a meeting (admin only).
-  app.post('/api/scheduling/meetings/:id/cancel', authenticateToken, (req: Request, res: Response) => {
+  // Cancel a meeting. Allowed for any admin, or for the employee who created it
+  // (cancelling is the CRM's soft-delete, so the row is kept for audit).
+  app.post('/api/scheduling/meetings/:id/cancel', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
-    handleScheduling(res, () => ({
-      meeting: cancel_meeting(user, Number(req.params.id), req.body?.reason ?? null),
-    }));
+    const meetingId = Number(req.params.id);
+    await refreshMeetings();
+    await handleSchedulingAsync(res, async () => {
+      const meeting = cancel_meeting(user, meetingId, req.body?.reason ?? null);
+      await persistMeeting(meeting.id);
+      return { meeting };
+    });
   });
 
   // Change the employees assigned to a meeting (admin only).
-  app.post('/api/scheduling/meetings/:id/assign', authenticateToken, (req: Request, res: Response) => {
+  app.post('/api/scheduling/meetings/:id/assign', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
+    const meetingId = Number(req.params.id);
     const { employeeIds, add, remove } = req.body ?? {};
-    handleScheduling(res, () => ({
-      meeting: assign_employee(user, Number(req.params.id), {
+    await refreshMeetings();
+    await handleSchedulingAsync(res, async () => {
+      const meeting = assign_employee(user, meetingId, {
         employeeIds: Array.isArray(employeeIds) ? employeeIds.map(Number) : undefined,
         add: Array.isArray(add) ? add.map(Number) : undefined,
         remove: Array.isArray(remove) ? remove.map(Number) : undefined,
-      }),
-    }));
+      });
+      await persistMeeting(meeting.id);
+      return { meeting };
+    });
   });
 
   // Send a meeting reminder to its assigned employees immediately.
-  app.post('/api/scheduling/meetings/:id/remind', authenticateToken, (req: Request, res: Response) => {
+  app.post('/api/scheduling/meetings/:id/remind', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
+    const meetingId = Number(req.params.id);
     const force = req.body?.force !== false;
-    handleScheduling(res, () => send_meeting_reminder(user, Number(req.params.id), { force }));
+    await refreshMeetings();
+    await handleSchedulingAsync(res, async () => {
+      const result = send_meeting_reminder(user, meetingId, { force });
+      await persistMeeting(result.meeting.id);
+      return result;
+    });
   });
 
   // Manually trigger the reminder sweep (admin) - useful for demos and testing.
-  app.post('/api/scheduling/reminders/run', authenticateToken, requireAdmin, (req: Request, res: Response) => {
-    handleScheduling(res, () => processDueReminders());
+  app.post('/api/scheduling/reminders/run', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
+    await refreshMeetings();
+    await handleSchedulingAsync(res, async () => {
+      const result = processDueReminders();
+      for (const id of result.meetingIds ?? []) await persistMeeting(id);
+      return result;
+    });
   });
 
   // ==========================================
@@ -6393,7 +6472,14 @@ export async function createApp() {
     }
 
     try {
+      await refreshMeetings();
       const result = await handleSchedulingMessage(user, message);
+
+      // A chatbot write mutates the same local rows the REST routes do, so it
+      // must be mirrored to Supabase too or it would vanish on a cold start.
+      if (result.mutated) {
+        for (const id of result.meetingIds ?? []) await persistMeeting(id);
+      }
 
       // Gemini only rewrites the wording; the facts always come from the service.
       const reply =
