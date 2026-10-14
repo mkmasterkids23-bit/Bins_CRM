@@ -1,0 +1,24 @@
+Record the production verification for the no-auto-tasks change
+
+The three scripts that reproduce the live checks, kept so the result can be
+re-run rather than taken on trust:
+
+* scratch/prod-autotask-verify.mjs — 15/15 against the deployed alias: an
+  empty task list, all five automation rules off, a public inquiry plus three
+  stage changes creating no task, and a manually created task that carries its
+  lead/due/priority/owner, moves Pending -> In Progress -> Completed and is
+  removed again.
+* scratch/final-state-check.mjs — production, Supabase and the local database
+  in one pass. Tasks are 0 in all three, rules are off in all three, and no
+  test rows survive.
+* scratch/restore-c0001-apply.mjs — restores Supabase client c...0001, which
+  the production probe overwrote, and reports how far that id collision has
+  spread (48 of 48 deterministic clients currently match their local
+  originals).
+
+The collision is worth recording: production's local database is ephemeral, so
+a genuinely new lead takes a small local id and the mirror derives `c` + that
+id, which may already hold an imported historical client. The probe created one
+such lead before the Sheet sync had run, overwrote c...0001 (name/email/status
+only — created_at and deleted_at were untouched), and the restore put the
+original values back from the local lead 1 row.
