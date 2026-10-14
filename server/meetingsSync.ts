@@ -168,8 +168,24 @@ const toIso = (value: unknown): string | null =>
   value instanceof Date ? value.toISOString() : value == null ? null : String(value);
 const timeHm = (value: unknown): string | null =>
   value == null ? null : String(value).slice(0, 5);
-const dateYmd = (value: unknown): string =>
-  value instanceof Date ? value.toISOString().slice(0, 10) : String(value);
+/**
+ * 'YYYY-MM-DD' for a value read from a Supabase `date` column.
+ *
+ * node-postgres builds that Date at LOCAL midnight, so taking the UTC parts
+ * would report the previous day anywhere ahead of UTC — measured against the
+ * live backend: server text `2026-10-02` arrives as `2026-10-01T20:00:00Z` in
+ * UTC+4, whose `toISOString().slice(0,10)` is `2026-10-01`. Calendar parts are
+ * correct in every timezone, including Vercel's UTC where this used to work by
+ * accident.
+ */
+const dateYmd = (value: unknown): string => {
+  if (value instanceof Date) {
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+  }
+  const raw = String(value);
+  const match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : raw;
+};
 
 /**
  * Mirrors one local meeting (plus its participants and reminders) into Supabase.

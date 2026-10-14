@@ -90,6 +90,11 @@ import {
   insertSupabaseLead,
 } from './server/supabaseStaffSync.js';
 import { mirrorMeetingToSupabase, syncSupabaseMeetingsToSqlite } from './server/meetingsSync.js';
+import {
+  deleteTaskInSupabase,
+  mirrorTaskToSupabase,
+  syncSupabaseTasksToSqlite,
+} from './server/tasksSync.js';
 import { registerAnalyticsRoutes } from './server/analytics.js';
 import {
   getComplaintHistory,
@@ -235,9 +240,15 @@ export async function createApp() {
       try {
         syncSupabaseStaffToSqlite(await listSupabaseStaff());
       } catch (error) {
-        console.error('Failed to refresh staff credentials from Supabase:', error);
-        res.status(503).json({ error: 'Unable to verify the current employee account.' });
-        return;
+        // A Supabase hiccup must not take login down with it. The password is
+        // checked against the bcrypt hash in the local users table immediately
+        // below either way, so fall back to that copy instead of refusing to
+        // authenticate — previously a saturated connection pool turned every
+        // login attempt into a 503.
+        console.error(
+          'Could not refresh staff credentials from Supabase; verifying against the local copy:',
+          error
+        );
       }
     }
 
@@ -1318,6 +1329,10 @@ export async function createApp() {
         return;
       }
     }
+    // The lead page lists this deal's tasks, so they must come from the durable
+    // store too — otherwise a recycled instance would show a different set here
+    // than on the Tasks page for the same record.
+    await refreshTasks();
     const leadId = Number(req.params.id);
     const user = req.user!;
 
@@ -3287,9 +3302,13 @@ export async function createApp() {
   // ==========================================
   // TASKS & REMINDERS API
   // ==========================================
-  app.get('/api/tasks', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/tasks', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const { lead_id, status, assigned_to, priority, due } = req.query;
+
+    // Supabase is the source of truth for tasks; without this a freshly
+    // recycled serverless instance would answer with its own empty copy.
+    await refreshTasks();
 
     // One shared implementation (server/taskAccess.ts) builds the list AND the
     // counts: visibility is applied before every filter, so filtering can never
@@ -3308,7 +3327,7 @@ export async function createApp() {
     res.json({ tasks, counts });
   });
 
-  app.post('/api/tasks', authenticateToken, (req: Request, res: Response) => {
+  app.post('/api/tasks', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const { lead_id, contact_id, title, due_date, priority, assigned_to } = req.body;
 
@@ -3395,10 +3414,14 @@ export async function createApp() {
       );
     }
 
+    // Mirror before answering so the row is durable even if this instance is
+    // recycled immediately afterwards.
+    await persistTask(Number(insertRes.lastInsertRowid));
+
     res.status(201).json({ success: true, task: created });
   });
 
-  app.patch('/api/tasks/:id', authenticateToken, (req: Request, res: Response) => {
+  app.patch('/api/tasks/:id', authenticateToken, async (req: Request, res: Response) => {
     const taskId = Number(req.params.id);
     const user = req.user!;
     const { status, due_date, title, priority, assigned_to } = req.body;
@@ -3481,10 +3504,14 @@ export async function createApp() {
       );
     }
 
+    // Mirror the new state so a status change made here is what every other
+    // instance reads next, instead of being lost with this instance's memory.
+    await persistTask(taskId);
+
     res.json({ success: true, task: updated });
   });
 
-  app.delete('/api/tasks/:id', authenticateToken, (req: Request, res: Response) => {
+  app.delete('/api/tasks/:id', authenticateToken, async (req: Request, res: Response) => {
     const taskId = Number(req.params.id);
     const user = req.user!;
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', [taskId]);
@@ -3498,6 +3525,12 @@ export async function createApp() {
       return;
     }
     runQuery('DELETE FROM tasks WHERE id = ?', [taskId]);
+
+    // Drop the Supabase copy as well — the local file may be gone tomorrow
+    // anyway, and leaving the remote row behind would make the next pull
+    // resurrect a task the user just deleted.
+    await removePersistedTask(taskId, task);
+
     res.json({ success: true, message: 'Task deleted' });
   });
 
@@ -3819,6 +3852,8 @@ export async function createApp() {
   app.get('/api/standup/briefing', authenticateToken, async (req: Request, res: Response) => {
     try {
       if (supabasePersistenceEnabled()) await syncSupabaseLeadAssignmentsToSqlite();
+      // The briefing quotes task totals, so read them from Supabase first.
+      await refreshTasks();
       const user = req.user!;
       const todayStr = new Date().toISOString().split('T')[0];
 
@@ -4324,6 +4359,9 @@ export async function createApp() {
       const user = req.user!;
       const { query } = req.body;
 
+      // Task figures in the answer have to match what the Tasks page shows.
+      await refreshTasks();
+
       if (!query || !query.trim()) {
         res.status(400).json({ error: 'Query string is required' });
         return;
@@ -4405,9 +4443,12 @@ export async function createApp() {
   // ==========================================
   // UNIVERSAL GLOBAL SEARCH
   // ==========================================
-  app.get('/api/search', authenticateToken, (req: Request, res: Response) => {
+  app.get('/api/search', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
     const qStr = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+    // Search must not surface a different task set than the Tasks page.
+    await refreshTasks();
 
     if (!qStr) {
       res.json({ leads: [], companies: [], contacts: [], tasks: [] });
@@ -6195,6 +6236,48 @@ export async function createApp() {
     }
   }
 
+  /**
+   * Pulls the authoritative task set from Supabase into the local database.
+   *
+   * On Vercel the local file is recreated per instance, so without this every
+   * instance would serve its own (possibly empty) task list. Only performs work
+   * where Supabase is the source of truth — a local dev database is never
+   * overwritten — and a Supabase hiccup is logged and ignored so the tasks page
+   * keeps working from whatever data this instance already has.
+   */
+  async function refreshTasks(): Promise<void> {
+    if (!supabasePersistenceEnabled()) return;
+    try {
+      await syncSupabaseTasksToSqlite();
+    } catch (err: any) {
+      console.error('[Tasks] Supabase refresh failed:', err?.message || err);
+    }
+  }
+
+  /** Best-effort mirror of a just-written task to Supabase. */
+  async function persistTask(taskId: number | null | undefined): Promise<void> {
+    if (!taskId || !supabasePersistenceEnabled()) return;
+    try {
+      await mirrorTaskToSupabase(taskId);
+    } catch (err: any) {
+      console.error('[Tasks] Supabase mirror failed:', err?.message || err);
+    }
+  }
+
+  /**
+   * Removes the Supabase copy of a deleted task. Must receive the row as it
+   * existed before the local DELETE, because that row is what identifies the
+   * remote record when this instance never mirrored it itself.
+   */
+  async function removePersistedTask(taskId: number, row: any): Promise<void> {
+    if (!taskId || !supabasePersistenceEnabled()) return;
+    try {
+      await deleteTaskInSupabase(taskId, row);
+    } catch (err: any) {
+      console.error('[Tasks] Supabase delete failed:', err?.message || err);
+    }
+  }
+
   /** Reads an optional ISO date (YYYY-MM-DD) from the query string. */
   function queryDate(value: unknown): string | undefined {
     const raw = typeof value === 'string' ? value.trim() : '';
@@ -6422,6 +6505,10 @@ export async function createApp() {
       res.status(400).json({ error: 'Message is required' });
       return;
     }
+
+    // Task questions are answered from the live database through the same
+    // access rules the API uses, so the durable copy has to be loaded first.
+    await refreshTasks();
 
     try {
       await refreshMeetings();

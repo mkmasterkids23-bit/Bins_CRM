@@ -72,9 +72,14 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
       syncSupabaseStaffToSqlite(remoteStaff);
     }
   } catch (error) {
-    console.error('Failed to verify staff account in Supabase:', error);
-    res.status(503).json({ error: 'Unable to verify the current staff account.' });
-    return;
+    // Best-effort check: if Supabase cannot be reached (pool saturated, brief
+    // outage) we still authenticate against the local account rather than
+    // failing every request in the app with a 503. The token is signature
+    // verified above, so this only skips the extra liveness confirmation.
+    console.error(
+      'Could not verify the staff account in Supabase; continuing with the local account:',
+      error
+    );
   }
 
   const currentUser = queryOne<UserPayload>(
