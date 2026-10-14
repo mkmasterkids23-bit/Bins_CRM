@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CheckSquare,
   Square,
@@ -13,6 +13,9 @@ import {
   X,
   ArrowUpRight,
   Check,
+  Play,
+  Pause,
+  RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useStaffDirectory } from '../hooks/useStaffDirectory';
@@ -25,9 +28,12 @@ interface TasksPageProps {
 
 interface TaskCounts {
   pending: number;
+  inProgress: number;
   completed: number;
   overdue: number;
 }
+
+type StatusFilter = 'pending' | 'in_progress' | 'completed' | 'all';
 
 export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
   const { authFetch, user } = useAuth();
@@ -35,15 +41,19 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
   // Live staff directory for the admin employee filter + assign-to dropdown.
   const { staff: employees } = useStaffDirectory();
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [counts, setCounts] = useState<TaskCounts>({ pending: 0, completed: 0, overdue: 0 });
+  const [counts, setCounts] = useState<TaskCounts>({ pending: 0, inProgress: 0, completed: 0, overdue: 0 });
   const [loading, setLoading] = useState(true);
-  const [statusFilter, setStatusFilter] = useState<'pending' | 'completed' | 'all'>('pending');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('pending');
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
   // Admin-only filters: by employee and by due date. Employees are scoped by
   // the backend regardless, so these never widen visibility.
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
   const [dueFilter, setDueFilter] = useState<string>('all');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  // Bumped on every fetch so only the newest request may write to state — a
+  // slow earlier response can never overwrite a newer one.
+  const fetchSeq = useRef(0);
 
   // New task form state
   const [title, setTitle] = useState('');
@@ -55,16 +65,28 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const fetchTasks = async () => {
+  const fetchTasks = async (opts?: { silent?: boolean }) => {
+    const seq = ++fetchSeq.current;
     try {
-      setLoading(true);
+      // A background refresh (live sync, after a toggle) must not blank the
+      // list, so only an explicit load turns the spinner on.
+      if (!opts?.silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
       // All filtering happens server-side so that changing a filter can never
       // drop data the user is allowed to see, and counts always reflect the
       // full allowed set (not just the filtered page).
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (priorityFilter !== 'all') params.set('priority', priorityFilter);
-      if (employeeFilter !== 'all') params.set('assigned_to', employeeFilter);
+      if (employeeFilter !== 'all') {
+        // 'me' (My Tasks) resolves to this admin's own user id — it is the
+        // same assigned_to filter used for any employee, never a widening of
+        // access; the backend applies the visibility scope on top regardless.
+        const assignedTo = employeeFilter === 'me' ? user?.id : employeeFilter;
+        if (assignedTo) params.set('assigned_to', String(assignedTo));
+      }
       if (dueFilter !== 'all') params.set('due', dueFilter);
       const qs = params.toString();
       const url = `/api/tasks${qs ? `?${qs}` : ''}`;
@@ -73,19 +95,29 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
         authFetch('/api/leads'),
       ]);
 
-      if (tasksRes.ok) {
-        const data = await tasksRes.json();
-        setTasks(data.tasks || []);
-        if (data.counts) setCounts(data.counts);
+      // A newer request is already in flight (or has landed) — discard this one.
+      if (seq !== fetchSeq.current) return;
+
+      if (!tasksRes.ok) {
+        const data = await tasksRes.json().catch(() => ({}));
+        // Surface the real failure instead of pretending the board is empty.
+        throw new Error(data.error || `Could not load tasks (HTTP ${tasksRes.status}).`);
       }
+      const data = await tasksRes.json();
+      setTasks(data.tasks || []);
+      if (data.counts) setCounts(data.counts);
+      setLoadError(null);
+
       if (leadsRes.ok) {
-        const data = await leadsRes.json();
-        setAvailableLeads(data.leads || []);
+        const leadData = await leadsRes.json();
+        if (seq === fetchSeq.current) setAvailableLeads(leadData.leads || []);
       }
-    } catch (err) {
-      console.error('Failed to load tasks:', err);
+    } catch (err: any) {
+      if (seq !== fetchSeq.current) return;
+      // Keep whatever is already on screen; just say why it may be out of date.
+      setLoadError(err?.message || 'Could not load tasks. Check your connection and try again.');
     } finally {
-      setLoading(false);
+      if (seq === fetchSeq.current) setLoading(false);
     }
   };
 
@@ -96,17 +128,21 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
   useEffect(
     () =>
       subscribeDataChanged((scope) => {
-        if (scopeMatches(scope, ['tasks', 'leads', 'staff'])) fetchTasks();
+        if (scopeMatches(scope, ['tasks', 'leads', 'staff'])) fetchTasks({ silent: true });
       }),
     [authFetch, statusFilter, priorityFilter, employeeFilter, dueFilter]
   );
 
-  const toggleTaskStatus = async (task: Task) => {
-    const newStatus = task.status === 'completed' ? 'pending' : 'completed';
+  /**
+   * Applies a status change optimistically, rolling the row back if the
+   * database refuses — a task must never appear completed when it was not
+   * saved, and never vanish because a request failed.
+   */
+  const patchTaskStatus = async (task: Task, newStatus: Task['status']) => {
+    if (task.status === newStatus) return;
+    const previous = task.status;
     // Optimistic UI update
-    setTasks((prev) =>
-      prev.map((t) => (t.id === task.id ? { ...t, status: newStatus } : t))
-    );
+    setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, status: newStatus } : t)));
 
     try {
       const res = await authFetch(`/api/tasks/${task.id}`, {
@@ -114,36 +150,52 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: newStatus }),
       });
-      if (res.ok) {
-        // Broadcast so lead pages, dashboards, and other tabs refresh too.
-        broadcastDataChanged('tasks');
-      } else {
-        // Revert on failure
-        fetchTasks();
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `Could not update the task (HTTP ${res.status}).`);
       }
-    } catch (err) {
-      console.error('Failed to toggle task status:', err);
-      fetchTasks();
+      // Broadcast so lead pages, dashboards, and other tabs refresh too, then
+      // silently refetch so the header counts stay truthful after the move.
+      broadcastDataChanged('tasks');
+      fetchTasks({ silent: true });
+    } catch (err: any) {
+      // Revert on failure so the board never shows a status the DB rejected.
+      setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, status: previous } : t)));
+      setLoadError(err?.message || 'Could not update the task.');
     }
   };
 
+  /** Checkbox: complete the task, or reopen it back to pending. */
+  const toggleTaskStatus = (task: Task) =>
+    patchTaskStatus(task, task.status === 'completed' ? 'pending' : 'completed');
+
+  /** Play/Pause: move an open task between pending and in progress. */
+  const startOrPauseTask = (task: Task) =>
+    patchTaskStatus(task, task.status === 'in_progress' ? 'pending' : 'in_progress');
+
   const deleteTask = async (taskId: number) => {
+    // Deletion is destructive and unrecoverable, so it is never a single
+    // accidental click; a refusal from the server is surfaced, not swallowed.
+    if (!window.confirm('Delete this task permanently? This cannot be undone.')) return;
+
     const previous = tasks;
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
     try {
       const res = await authFetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
       if (res.ok) {
+        setLoadError(null);
         broadcastDataChanged('tasks');
+        fetchTasks({ silent: true });
       } else {
         // Roll back the optimistic removal so the task doesn't "vanish" and
         // reappear only after a refresh.
-        setTasks(previous);
         const data = await res.json().catch(() => ({}));
-        console.error('Failed to delete task:', data.error || res.status);
+        setTasks(previous);
+        setLoadError(data.error || `Could not delete the task (HTTP ${res.status}).`);
       }
-    } catch (err) {
-      console.error('Failed to delete task:', err);
+    } catch (err: any) {
       setTasks(previous);
+      setLoadError(err?.message || 'Could not delete the task. Check your connection and try again.');
     }
   };
 
@@ -185,8 +237,17 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
   };
 
   const pendingCount = counts.pending;
+  const inProgressCount = counts.inProgress ?? 0;
   const completedCount = counts.completed;
   const overdueCount = counts.overdue;
+
+  /** Tab + card definitions kept in one place so counts and tabs can't drift. */
+  const statusTabs: Array<{ key: StatusFilter; label: string; count: number }> = [
+    { key: 'pending', label: 'Pending', count: pendingCount },
+    { key: 'in_progress', label: 'In Progress', count: inProgressCount },
+    { key: 'completed', label: 'Completed', count: completedCount },
+    { key: 'all', label: 'All Tasks', count: pendingCount + inProgressCount + completedCount },
+  ];
 
   return (
     <div className="space-y-6">
@@ -212,13 +273,20 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
 
       {/* Metrics — from server-side counts over the full allowed set, so they
           stay accurate no matter which filters are active. */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xs">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400 dark:text-slate-500 uppercase tracking-wider">Pending Tasks</span>
             <Clock className="h-4 w-4 text-amber-500 dark:text-amber-400" />
           </div>
           <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{pendingCount}</p>
+        </div>
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-400 dark:text-slate-500 uppercase tracking-wider">In Progress</span>
+            <Play className="h-4 w-4 text-sky-500 dark:text-sky-400" />
+          </div>
+          <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{inProgressCount}</p>
         </div>
         <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xs">
           <div className="flex items-center justify-between">
@@ -236,39 +304,39 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
         </div>
       </div>
 
+      {/* Load failure: say so instead of pretending the board is empty. */}
+      {loadError && !loading && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 dark:border-rose-500/30 dark:bg-rose-500/10 px-4 py-3">
+          <span className="flex items-center gap-2 text-sm text-rose-700 dark:text-rose-300">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {loadError}
+          </span>
+          <button
+            onClick={() => fetchTasks()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30 hover:bg-rose-100 dark:hover:bg-rose-500/20 transition-colors"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Controls & Filter bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 shadow-2xs">
-        <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
-          <button
-            onClick={() => setStatusFilter('pending')}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-              statusFilter === 'pending'
-                ? 'bg-white text-indigo-700 dark:text-indigo-300 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Pending ({pendingCount})
-          </button>
-          <button
-            onClick={() => setStatusFilter('completed')}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-              statusFilter === 'completed'
-                ? 'bg-white text-indigo-700 dark:text-indigo-300 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Completed ({completedCount})
-          </button>
-          <button
-            onClick={() => setStatusFilter('all')}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-              statusFilter === 'all'
-                ? 'bg-white text-indigo-700 dark:text-indigo-300 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            All Tasks
-          </button>
+        <div className="flex flex-wrap items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
+          {statusTabs.map((tab) => (
+            <button
+              key={tab.key}
+              onClick={() => setStatusFilter(tab.key)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                statusFilter === tab.key
+                  ? 'bg-white text-indigo-700 dark:text-indigo-300 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900 dark:hover:text-slate-300'
+              }`}
+            >
+              {tab.label} ({tab.count})
+            </button>
+          ))}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -306,6 +374,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
                 className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 focus:outline-none"
               >
                 <option value="all">All Employees</option>
+                <option value="me">My Tasks</option>
                 {employees.map((emp) => (
                   <option key={emp.id} value={emp.id}>
                     {emp.name}
@@ -339,7 +408,9 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
         </div>
       ) : tasks.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-          No tasks found matching your filter.
+          {loadError
+            ? 'Tasks could not be loaded. Use Retry above to try again.'
+            : 'No tasks found matching your filter.'}
         </div>
       ) : (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden shadow-2xs">
@@ -393,6 +464,11 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
                       >
                         {t.priority}
                       </span>
+                      {t.status === 'in_progress' && (
+                        <span className="inline-flex items-center rounded bg-sky-50 dark:bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-bold uppercase text-sky-700 dark:text-sky-300">
+                          In Progress
+                        </span>
+                      )}
                       {t.assigned_to_name && (
                         <span className="inline-flex items-center rounded bg-indigo-50 dark:bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
                           {t.assigned_to_name}
@@ -415,6 +491,25 @@ export const TasksPage: React.FC<TasksPageProps> = ({ onNavigate }) => {
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {/* Open tasks can be started or paused; completed ones are
+                      reopened with the checkbox on the left. */}
+                  {!isCompleted && (
+                    <button
+                      onClick={() => startOrPauseTask(t)}
+                      className={`rounded-lg p-1.5 transition-colors ${
+                        t.status === 'in_progress'
+                          ? 'bg-sky-50 dark:bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                          : 'text-slate-300 hover:bg-sky-50 dark:hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400'
+                      }`}
+                      title={t.status === 'in_progress' ? 'Move back to pending' : 'Start working on this task'}
+                    >
+                      {t.status === 'in_progress' ? (
+                        <Pause className="h-4 w-4" />
+                      ) : (
+                        <Play className="h-4 w-4" />
+                      )}
+                    </button>
+                  )}
                   <button
                     onClick={() => deleteTask(t.id)}
                     className="rounded-lg p-1.5 text-slate-300 hover:bg-rose-50 dark:hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"

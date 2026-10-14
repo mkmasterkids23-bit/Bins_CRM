@@ -462,10 +462,120 @@ Return JSON with this exact schema:
   };
 }
 
+/**
+ * Deterministic, database-backed answers for task questions.
+ *
+ * The caller passes ONLY the rows that user is allowed to see (built by
+ * server/taskAccess.ts), so this can never answer with another employee's
+ * work. Task questions are answered from the rows themselves rather than from
+ * a model, so "what is due today" can never drift from the task board.
+ *
+ * Returns null when the question is not about tasks, handing control back to
+ * the deals/leads path.
+ */
+function buildTaskAnswer(
+  userQuery: string,
+  tasks: any[]
+): { answer: string; matchedLeadIds: number[] } | null {
+  const q = userQuery.toLowerCase();
+  const isTaskQuery =
+    /\b(tasks?|todos?|to-dos?|action items?|deadlines?|due dates?|priorit(?:y|ies)|follow-?ups?)\b/.test(q) ||
+    /\b(overdue|past due|due today|due tomorrow|due this week)\b/.test(q);
+  if (!isTaskQuery) return null;
+
+  // UTC calendar date — the same clock SQLite's date('now') uses for the
+  // overdue filter, so the chatbot and the board always agree.
+  const today = new Date().toISOString().slice(0, 10);
+  const shift = (iso: string, days: number) => {
+    const d = new Date(`${iso}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
+  };
+  const weekEnd = shift(today, 7);
+
+  const open = tasks.filter((t) => t.status !== 'completed');
+  const isOverdue = (t: any) => t.status !== 'completed' && t.due_date < today;
+
+  let list: any[];
+  let bucket: string;
+
+  if (/\b(overdue|past due|late|behind schedule|missed)\b/.test(q)) {
+    list = tasks.filter(isOverdue);
+    bucket = 'overdue';
+  } else if (/\btomorrow\b/.test(q)) {
+    list = open.filter((t) => t.due_date === shift(today, 1));
+    bucket = 'due tomorrow';
+  } else if (/\b(today|due now|right now)\b/.test(q)) {
+    list = open.filter((t) => t.due_date <= today);
+    bucket = 'due today or earlier';
+  } else if (/\b(this week|next 7 days|next week|upcoming|coming up)\b/.test(q)) {
+    list = open.filter((t) => t.due_date <= weekEnd);
+    bucket = 'due in the next 7 days';
+  } else if (/\b(completed|finished|have i (done|finished|completed)|did i (do|finish|complete))\b/.test(q)) {
+    list = tasks.filter((t) => t.status === 'completed');
+    bucket = 'completed';
+  } else if (/\b(in progress|working on|underway|started)\b/.test(q)) {
+    list = tasks.filter((t) => t.status === 'in_progress');
+    bucket = 'in progress';
+  } else if (/\b(pending|not started|still to do|open)\b/.test(q)) {
+    list = tasks.filter((t) => t.status === 'pending');
+    bucket = 'pending';
+  } else {
+    list = open;
+    bucket = 'open';
+  }
+
+  // Optional priority refinement: "which high priority tasks are due this week".
+  const prioMatch = q.match(/\b(high|medium|low)\b.*\bpriorit|\bpriorit\w*\b.*\b(high|medium|low)\b/);
+  const wantedPriority = prioMatch ? prioMatch[1] || prioMatch[2] : /\bhigh\b/.test(q) && /\bpriorit/.test(q) ? 'high' : null;
+  if (wantedPriority) {
+    list = list.filter((t) => String(t.priority).toLowerCase() === wantedPriority);
+    bucket += ` with ${wantedPriority} priority`;
+  }
+
+  const counts = {
+    open: open.length,
+    inProgress: tasks.filter((t) => t.status === 'in_progress').length,
+    completed: tasks.filter((t) => t.status === 'completed').length,
+    overdue: tasks.filter(isOverdue).length,
+  };
+
+  const header =
+    list.length === 0
+      ? `You have no tasks ${bucket}.`
+      : `You have ${list.length} task${list.length === 1 ? '' : 's'} ${bucket}:`;
+
+  const lines = [...list]
+    .sort((a, b) => String(a.due_date).localeCompare(String(b.due_date)) || String(b.priority).padStart(1, 'x').localeCompare(String(a.priority).padStart(1, 'x')))
+    .map((t) => {
+      const due = t.status === 'completed' && t.completed_at
+        ? `done ${String(t.completed_at).slice(0, 10)}`
+        : `due ${t.due_date}`;
+      const bits = [due, `${t.priority} priority`];
+      if (t.lead_name) bits.push(`deal: ${t.lead_name}`);
+      if (t.assigned_to_name) bits.push(t.assigned_to_name);
+      return `- ${t.title} (${bits.join(' | ')})`;
+    });
+
+  const footer =
+    `Totals — open: ${counts.open}, in progress: ${counts.inProgress}, ` +
+    `completed: ${counts.completed}, overdue: ${counts.overdue}.`;
+
+  return {
+    answer: [header, ...lines, '', footer].filter((s) => s !== '').join('\n'),
+    matchedLeadIds: [...new Set(list.map((t) => t.lead_id).filter((id) => id != null))],
+  };
+}
+
 export async function naturalLanguageCRMQuery(
   userQuery: string,
   records: { leads: any[]; companies: any[]; tasks: any[] }
 ): Promise<{ answer: string; matchedLeadIds: number[] }> {
+  // Task questions are answered straight from the caller's own task rows, so
+  // they are always current and always permission-scoped.
+  const taskAnswer = buildTaskAnswer(userQuery, records.tasks || []);
+  if (taskAnswer) return taskAnswer;
+
   const client = getAIClient();
   const recordsSummary = records.leads.map((l) => ({
     id: l.id,
@@ -479,6 +589,19 @@ export async function naturalLanguageCRMQuery(
     rep: l.assigned_to_name,
   }));
 
+  // Same scoping as the task board: the model only ever sees tasks the caller
+  // is allowed to read, and every status is included so mixed questions such
+  // as "which deals have overdue follow-ups" can be answered correctly.
+  const taskSummary = (records.tasks || []).map((t) => ({
+    id: t.id,
+    title: t.title,
+    due: t.due_date,
+    status: t.status,
+    priority: t.priority,
+    deal: t.lead_name || null,
+    owner: t.assigned_to_name || null,
+  }));
+
   const prompt = `You are an AI-Native CRM intelligence assistant.
 Answer the user's natural language query using the provided CRM dataset.
 
@@ -487,10 +610,14 @@ User Query: "${userQuery}"
 Available Deals/Leads Dataset:
 ${JSON.stringify(recordsSummary, null, 2)}
 
+Available Tasks Dataset (already filtered to what this user may see):
+${JSON.stringify(taskSummary, null, 2)}
+
 Instructions:
 1. Identify all lead/deal IDs that match the query criteria.
 2. Provide a crisp, helpful 2-4 sentence executive response explaining the findings, totals, or recommendations.
-3. Return strictly JSON:
+3. When the query is about tasks, deadlines or priorities, answer from the Tasks Dataset.
+4. Return strictly JSON:
 {
   "matchedLeadIds": [1, 3],
   "answer": "Found 2 matching high-value opportunities totaling $120,000..."

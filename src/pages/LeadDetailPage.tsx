@@ -917,7 +917,14 @@ export const LeadDetailPage: React.FC<LeadDetailPageProps> = ({ leadId, onBack, 
                             {task.title}
                           </span>
                         </div>
-                        <span className="text-[11px] text-slate-400 dark:text-slate-500">Due {task.due_date}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {task.status === 'in_progress' && (
+                            <span className="rounded bg-sky-50 dark:bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-bold uppercase text-sky-700 dark:text-sky-300">
+                              In Progress
+                            </span>
+                          )}
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">Due {task.due_date}</span>
+                        </div>
                       </div>
                     );
                   })}

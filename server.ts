@@ -8,6 +8,13 @@ import { triggerEmailWorkflows, formatTemplate, sendAdminSubmissionNotification,
 import { authenticateToken, requireAdmin, generateToken } from './server/auth.js';
 import type { UserPayload } from './server/auth.js';
 import {
+  listTasksForActor,
+  taskAccessFilter,
+  userCanAccessTask,
+  TASK_STATUSES,
+  TASK_SELECT,
+} from './server/taskAccess.js';
+import {
   generateAIDraftEmail,
   summarizeMeetingAndExtractTasks,
   summarizeDealTimeline,
@@ -168,47 +175,10 @@ export async function createApp() {
     };
   }
 
-  // ---- Task visibility (single source of truth for the tasks API) ----------
-  // An employee's allowed tasks = tasks assigned to them + tasks on leads they
-  // own or co-own (a lead owner must see every follow-up on their deal, even
-  // ones the admin assigned to someone else). Admins see everything. Every
-  // task-reading surface (list, search, standup, reports) must use this clause
-  // so nothing leaks between employees.
-  function taskAccessFilter(user: { id: number; role: string }, taskAlias = 't', leadAlias = 'l') {
-    if (user.role !== 'employee') return { clause: '', params: [] as any[] };
-    return {
-      clause:
-        ` AND (${taskAlias}.assigned_to = ?` +
-        ` OR ${leadAlias}.assigned_to = ?` +
-        ` OR EXISTS (SELECT 1 FROM lead_co_assignments c WHERE c.lead_id = ${leadAlias}.id AND c.user_id = ?))`,
-      params: [user.id, user.id, user.id] as any[],
-    };
-  }
-
-  /**
-   * Mutation-level task access check for PATCH/DELETE. Mirrors the read scope:
-   * admin always; employees only tasks assigned to them or on leads they
-   * own/co-own. Returns false for missing tasks.
-   */
-  function userCanAccessTask(
-    user: { id: number; role: string },
-    task: { assigned_to?: number | null; lead_id?: number | null }
-  ): boolean {
-    if (user.role === 'admin') return true;
-    if (task.assigned_to === user.id) return true;
-    if (task.lead_id) {
-      const lead = queryOne<{ assigned_to: number | null }>(
-        'SELECT assigned_to FROM leads WHERE id = ?',
-        [task.lead_id]
-      );
-      if (lead && lead.assigned_to === user.id) return true;
-      return !!queryOne('SELECT id FROM lead_co_assignments WHERE lead_id = ? AND user_id = ?', [
-        task.lead_id,
-        user.id,
-      ]);
-    }
-    return false;
-  }
+  // ---- Task visibility ------------------------------------------------------
+  // Moved to server/taskAccess.ts so the REST API, the CRM chatbot, the
+  // standup briefing and global search all share ONE implementation. The
+  // chatbot must never be able to answer with rows the API would refuse.
 
   /**
    * Every employee-selection dropdown in the app (lead owner, routing rules,
@@ -1412,12 +1382,14 @@ export async function createApp() {
       [leadId]
     );
 
+    // Same ordering as GET /api/tasks: work still to do first, completed last,
+    // so the lead's Tasks tab and the main Tasks menu present identical rows.
     const tasks = queryAll(
       `SELECT t.*, u.name as assigned_to_name
        FROM tasks t
        LEFT JOIN users u ON t.assigned_to = u.id
        WHERE t.lead_id = ?
-       ORDER BY t.status ASC, t.due_date ASC`,
+       ORDER BY CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END, t.due_date ASC, t.id DESC`,
       [leadId]
     );
 
@@ -3319,88 +3291,19 @@ export async function createApp() {
     const user = req.user!;
     const { lead_id, status, assigned_to, priority, due } = req.query;
 
-    let sql = `
-      SELECT t.*, l.name as lead_name, l.company as lead_company, u.name as assigned_to_name
-      FROM tasks t
-      LEFT JOIN leads l ON t.lead_id = l.id
-      LEFT JOIN users u ON t.assigned_to = u.id
-      WHERE 1=1
-    `;
-    const params: any[] = [];
-
-    // Backend-enforced visibility: employees only ever receive their allowed
-    // tasks (assigned to them or on leads they own/co-own). This applies BEFORE
-    // any filter, so filtering can never widen access.
-    const access = taskAccessFilter(user, 't', 'l');
-    sql += access.clause;
-    params.push(...access.params);
-
-    if (lead_id) {
-      sql += ' AND t.lead_id = ?';
-      params.push(Number(lead_id));
-    }
-
-    if (status && status !== 'all') {
-      sql += ' AND t.status = ?';
-      params.push(status);
-    }
-
-    // Admin filters (also honored for employees, but always within the access
-    // scope above so they can never see another employee's tasks).
-    if (assigned_to && assigned_to !== 'all') {
-      if (assigned_to === 'unassigned') {
-        sql += ' AND (t.assigned_to IS NULL OR t.assigned_to = 0)';
-      } else {
-        sql += ' AND t.assigned_to = ?';
-        params.push(Number(assigned_to));
-      }
-    }
-
-    if (priority && priority !== 'all') {
-      sql += ' AND t.priority = ?';
-      params.push(priority);
-    }
-
-    if (due && due !== 'all') {
-      if (due === 'overdue') {
-        sql += " AND t.status = 'pending' AND t.due_date < date('now')";
-      } else if (due === 'today') {
-        sql += " AND t.due_date = date('now')";
-      } else if (due === 'week') {
-        sql += " AND t.due_date BETWEEN date('now') AND date('now', '+7 days')";
-      } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(due))) {
-        sql += ' AND t.due_date = ?';
-        params.push(String(due));
-      }
-    }
-
-    sql += ' ORDER BY t.status ASC, t.due_date ASC, t.id DESC';
-    const tasks = queryAll(sql, params);
-
-    // Summary counts computed over the SAME access scope but ignoring the
-    // list filters — so the dashboard cards stay stable and never "lose" data
-    // when the user changes filters.
-    const countScope = access.clause;
-    const counts = {
-      pending: Number(
-        queryOne<{ c: number }>(
-          `SELECT COUNT(*) as c FROM tasks t LEFT JOIN leads l ON t.lead_id = l.id WHERE t.status = 'pending'${countScope}`,
-          access.params
-        )?.c || 0
-      ),
-      completed: Number(
-        queryOne<{ c: number }>(
-          `SELECT COUNT(*) as c FROM tasks t LEFT JOIN leads l ON t.lead_id = l.id WHERE t.status = 'completed'${countScope}`,
-          access.params
-        )?.c || 0
-      ),
-      overdue: Number(
-        queryOne<{ c: number }>(
-          `SELECT COUNT(*) as c FROM tasks t LEFT JOIN leads l ON t.lead_id = l.id WHERE t.status = 'pending' AND t.due_date < date('now')${countScope}`,
-          access.params
-        )?.c || 0
-      ),
-    };
+    // One shared implementation (server/taskAccess.ts) builds the list AND the
+    // counts: visibility is applied before every filter, so filtering can never
+    // widen access, and the dashboard cards always reflect the whole allowed
+    // set rather than the currently filtered page. The CRM chatbot reads
+    // through this same function, so it can never answer with rows this
+    // endpoint would refuse.
+    const { tasks, counts } = listTasksForActor(user, {
+      lead_id: lead_id ? Number(lead_id) : null,
+      status: typeof status === 'string' ? status : null,
+      assigned_to: typeof assigned_to === 'string' ? assigned_to : null,
+      priority: typeof priority === 'string' ? priority : null,
+      due: typeof due === 'string' ? due : null,
+    });
 
     res.json({ tasks, counts });
   });
@@ -3515,7 +3418,7 @@ export async function createApp() {
     }
 
     const nextStatus = status || task.status;
-    if (!['pending', 'completed'].includes(nextStatus)) {
+    if (!TASK_STATUSES.includes(nextStatus)) {
       res.status(400).json({ error: 'Invalid status' });
       return;
     }
@@ -3536,12 +3439,13 @@ export async function createApp() {
     }
 
     // Compute completed_at in JS so the transition logic is explicit and
-    // reliable: completing stamps the time exactly once, reopening clears it.
+    // reliable: completing stamps the time exactly once, moving back out of
+    // Completed (reopen or restart) clears it.
     const wasCompleted = task.status === 'completed';
     let nextCompletedAt = task.completed_at || null;
     if (nextStatus === 'completed' && !wasCompleted) {
       nextCompletedAt = new Date().toISOString();
-    } else if (nextStatus === 'pending' && wasCompleted) {
+    } else if (nextStatus !== 'completed' && wasCompleted) {
       nextCompletedAt = null;
     }
 
@@ -4240,6 +4144,14 @@ export async function createApp() {
         return;
       }
 
+      // This endpoint CREATES tasks on the lead, so the caller must own or
+      // co-own it — otherwise an employee could inject tasks into someone
+      // else's deal (and read its notes back in the summary).
+      if (!userCanAccessLead(user, leadId, lead.assigned_to)) {
+        res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
+        return;
+      }
+
       const summaryResult = await summarizeMeetingAndExtractTasks(notesText.trim(), {
         name: lead.name,
         company: lead.company,
@@ -4292,6 +4204,7 @@ export async function createApp() {
   // 3. AI Deal Timeline Synthesis
   app.post('/api/ai/summarize-timeline', authenticateToken, async (req: Request, res: Response) => {
     try {
+      const user = req.user!;
       const { leadId } = req.body;
       if (!leadId) {
         res.status(400).json({ error: 'leadId is required' });
@@ -4301,6 +4214,13 @@ export async function createApp() {
       const lead = queryOne<any>('SELECT * FROM leads WHERE id = ?', [leadId]);
       if (!lead) {
         res.status(404).json({ error: 'Lead not found' });
+        return;
+      }
+
+      // Reads this lead's activities AND its tasks, so it follows the same
+      // lead-ownership rule as the tasks API.
+      if (!userCanAccessLead(user, leadId, lead.assigned_to)) {
+        res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
         return;
       }
 
@@ -4326,6 +4246,7 @@ export async function createApp() {
   // Deal Risk Evaluation & AI Scoring
   app.post('/api/ai/deal-risk', authenticateToken, async (req: Request, res: Response) => {
     try {
+      const user = req.user!;
       const { leadId } = req.body;
       if (!leadId) {
         res.status(400).json({ error: 'leadId is required' });
@@ -4335,6 +4256,13 @@ export async function createApp() {
       const lead = queryOne<any>('SELECT * FROM leads WHERE id = ?', [leadId]);
       if (!lead) {
         res.status(404).json({ error: 'Lead not found' });
+        return;
+      }
+
+      // Reads this lead's activities AND its tasks, so it follows the same
+      // lead-ownership rule as the tasks API.
+      if (!userCanAccessLead(user, leadId, lead.assigned_to)) {
+        res.status(403).json({ error: 'Forbidden: You do not have access to this lead' });
         return;
       }
 
@@ -4415,7 +4343,17 @@ export async function createApp() {
 
       const leads = queryAll(leadsSql, params);
       const companies = queryAll('SELECT * FROM companies');
-      const tasks = queryAll('SELECT * FROM tasks WHERE status = "pending"');
+      // Tasks are scoped by the SAME rules as /api/tasks (server/taskAccess.ts):
+      // the chatbot must never be able to answer with another employee's tasks.
+      // All statuses are included so "what did I finish?" answers correctly.
+      const taskScope = taskAccessFilter(user, 't', 'l');
+      const tasks = queryAll(
+        TASK_SELECT +
+          ' WHERE 1=1' +
+          taskScope.clause +
+          ' ORDER BY t.due_date ASC, t.status ASC, t.id ASC',
+        taskScope.params
+      );
 
       const result = await naturalLanguageCRMQuery(query.trim(), { leads, companies, tasks });
       res.json({ success: true, answer: result.answer, matchedLeadIds: result.matchedLeadIds });
@@ -6460,6 +6398,20 @@ export async function createApp() {
   // ==========================================
   // CRM CHATBOT - SCHEDULING CONVERSATION
   // ==========================================
+  // Task answers are exact counts and due dates pulled straight from the task
+  // board. Rewording them through Gemini risks the numbers drifting away from
+  // the database, so those replies are returned verbatim.
+  const POLISH_FREE_INTENTS = new Set([
+    'my_tasks',
+    'my_tasks_today',
+    'my_tasks_tomorrow',
+    'my_tasks_week',
+    'my_tasks_overdue',
+    'my_tasks_completed',
+    'employee_tasks',
+    'task_action',
+  ]);
+
   // The chatbot identifies the caller from the JWT and may only act through the
   // scheduling service actions, so it can never bypass a permission check.
   app.post('/api/chatbot/scheduling', authenticateToken, async (req: Request, res: Response) => {
@@ -6483,7 +6435,9 @@ export async function createApp() {
 
       // Gemini only rewrites the wording; the facts always come from the service.
       const reply =
-        req.body?.polish === false ? result.reply : await polishReply(result.reply, message);
+        req.body?.polish === false || POLISH_FREE_INTENTS.has(result.intent)
+          ? result.reply
+          : await polishReply(result.reply, message);
 
       res.json({ success: true, ...result, reply });
     } catch (err: any) {

@@ -31,6 +31,7 @@ import {
   get_status_breakdown,
   list_clients,
 } from '../crmInsights.js';
+import { listTasksForActor, TaskListFilters, TaskRow } from '../taskAccess.js';
 
 /**
  * ==========================================
@@ -41,6 +42,10 @@ import {
  * read-only CRM insight functions, both of which perform the role and permission
  * checks. If the employee is not allowed to do something, the action throws and
  * the chatbot reports the refusal instead of silently doing it.
+ *
+ * Task questions follow the same rule: they go through `listTasksForActor`
+ * (server/taskAccess.ts), the very function GET /api/tasks uses, so the
+ * chatbot can never answer with a task the API would refuse to show.
  */
 
 let aiClient: GoogleGenAI | null = null;
@@ -89,6 +94,14 @@ export type SchedulingIntent =
   | 'crm_team'
   | 'crm_client_profile'
   | 'crm_list_clients'
+  | 'my_tasks'
+  | 'my_tasks_today'
+  | 'my_tasks_tomorrow'
+  | 'my_tasks_week'
+  | 'my_tasks_overdue'
+  | 'my_tasks_completed'
+  | 'employee_tasks'
+  | 'task_action'
   | 'unknown';
 
 /**
@@ -114,6 +127,15 @@ export function detectIntent(message: string): SchedulingIntent {
 
   if (/\b(help|what can you do|how do i use)\b/.test(q)) return 'help';
 
+  // "Complete task 4" / "delete the task" — a command aimed at a task. Task
+  // changes are made from the Tasks page, so point the user there instead of
+  // guessing (or letting the meeting-write matchers below swallow it).
+  if (
+    /^(?:can\s+you\s+|please\s+|could\s+you\s+)?(?:mark|complete|finish|delete|remove|cancel|create|add|update|assign|reassign|reschedule|postpone|change|start|reopen)\s+(?:a\s+|an\s+|the\s+|this\s+|that\s+|my\s+|new\s+)*(?:task|todo|to-do|action item)/.test(q)
+  ) {
+    return 'task_action';
+  }
+
   if (/\b(cancel|delete|remove)\b/.test(q) && /\b(meeting|appointment|call|demo)\b/.test(q))
     return 'cancel_meeting';
   if (/\b(reassign|re-assign|unassign|change .*employee|add .* to the meeting)\b/.test(q))
@@ -124,6 +146,39 @@ export function detectIntent(message: string): SchedulingIntent {
     /\b(schedule|book|arrange|create|set up|set|add|put) (a |an )?(new )?(meeting|call|demo|appointment)\b/.test(q)
   )
     return 'create_meeting';
+
+  // ---- Task questions -------------------------------------------------------
+  // Deliberately AFTER the meeting write matchers (so "schedule a meeting about
+  // tasks" still creates a meeting) but BEFORE the meeting reads below —
+  // otherwise "what tasks do I have today" would be swallowed by the "today"
+  // meeting matcher.
+  if (
+    /\b(tasks?|todos?|to-dos?|action items?|deadlines?|due dates?|priorit(?:y|ies))\b/.test(q) ||
+    /\b(overdue|past due)\b/.test(q) ||
+    // "What did I complete?" / "What have I finished?" carry no task noun, so
+    // completion asks are matched on their own — but only when the question is
+    // not about meetings, so "which meetings did I complete" keeps its own path.
+    (/\b(?:what|which|how many|show|list|any)\b[^?!.]*\b(?:complete\w*|finish\w*|done)\b|\b(?:did|have)\s+i\b[^?!.]*\b(?:complete\w*|finish\w*|done)\b/.test(q) &&
+      !/\b(meetings?|appointments?|calendar|schedule)\b/.test(q))
+  ) {
+    // "Sarah's tasks", "tasks for Sarah", "what tasks does Sarah have" — the
+    // name and the permission check are resolved in the handler, which throws
+    // a 403 for anyone but themselves (admins excepted).
+    if (
+      /(?:'s|’s)\s+tasks?\b/.test(q) ||
+      /\btasks?\s+(?:for|of)\s+\S/.test(q) ||
+      /\bwhat\s+tasks\s+does\s+\S/.test(q) ||
+      /\bwhose\s+tasks?\b/.test(q)
+    ) {
+      return 'employee_tasks';
+    }
+    if (/\b(overdue|past due|late|behind schedule|missed)\b/.test(q)) return 'my_tasks_overdue';
+    if (/\b(?:complete\w*|finish\w*|done)\b/.test(q)) return 'my_tasks_completed';
+    if (/\btomorrow\b/.test(q)) return 'my_tasks_tomorrow';
+    if (/\b(today|due now|right now)\b/.test(q)) return 'my_tasks_today';
+    if (/\b(this week|next week|next 7 days|upcoming|coming up|week)\b/.test(q)) return 'my_tasks_week';
+    return 'my_tasks';
+  }
 
   // Asking about SOMEONE'S calendar: "Sarah's schedule", "meetings for Sarah",
   // "what meetings does Sarah have", "show me Sarah's calendar". Resolution of
@@ -365,6 +420,143 @@ function describeMeetings(meetings: MeetingView[], header: string): string {
   const lines = meetings.map(meetingLine).join('\n');
   const count = meetings.length;
   return `${header}\n\n${lines}\n\nTotal: ${count} meeting${count === 1 ? '' : 's'}. Reminders are sent at each meeting's selected times.`;
+}
+
+// ==========================================
+// TASK QUESTIONS (scoped by server/taskAccess.ts)
+// ==========================================
+// These call `listTasksForActor` — the same function GET /api/tasks uses — so
+// the chatbot can never answer with a task the API would refuse to show, and
+// both surfaces always agree on counts.
+
+/** UTC YYYY-MM-DD: the clock SQLite's date('now') uses for due-date filters,
+ *  so the chatbot and the tasks board never disagree about "today". */
+function todayUtcIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** Formats one task for the chatbot's text answer. */
+function taskLine(task: TaskRow): string {
+  const statusTag =
+    task.status === 'completed' ? ' [COMPLETED]' : task.status === 'in_progress' ? ' [IN PROGRESS]' : '';
+  const bits = [`due ${task.due_date}`, `${task.priority} priority`];
+  if (task.lead_name) bits.push(`deal: ${task.lead_name}`);
+  if (task.assigned_to_name) bits.push(task.assigned_to_name);
+  return `- ${task.title} (${bits.join(' | ')})${statusTag}`;
+}
+
+/** Renders a task list plus scope-wide totals as the chatbot's answer. */
+function describeTasks(
+  tasks: TaskRow[],
+  header: string,
+  counts: { pending: number; inProgress: number; completed: number; overdue: number }
+): string {
+  const body = tasks.length === 0 ? 'Nothing to show here.' : tasks.map(taskLine).join('\n');
+  const totals =
+    `Totals — open: ${counts.pending + counts.inProgress}, in progress: ${counts.inProgress}, ` +
+    `completed: ${counts.completed}, overdue: ${counts.overdue}.`;
+  return `${header}\n\n${body}\n\n${totals}`;
+}
+
+/** Answers "what are my tasks ...?" for one of the read intents. */
+function handleMyTasks(actor: SchedulingActor, intent: SchedulingIntent): ChatbotReply {
+  const today = todayUtcIso();
+  let filters: TaskListFilters;
+  let header: string;
+
+  switch (intent) {
+    case 'my_tasks_today':
+      // Today's work plus anything that slipped, so the answer is actually
+      // actionable rather than silently hiding overdue items.
+      filters = { open_only: true, due: 'today_or_overdue' };
+      header = `Your tasks due today (${today}) or earlier:`;
+      break;
+    case 'my_tasks_tomorrow': {
+      const tomorrow = shiftIsoDate(today, 1);
+      filters = { open_only: true, due: tomorrow };
+      header = `Your tasks due tomorrow (${tomorrow}):`;
+      break;
+    }
+    case 'my_tasks_overdue':
+      filters = { open_only: true, due: 'overdue' };
+      header = 'Your overdue tasks:';
+      break;
+    case 'my_tasks_week':
+      filters = { open_only: true, due: 'week' };
+      header = 'Your tasks due in the next 7 days:';
+      break;
+    case 'my_tasks_completed':
+      filters = { status: 'completed' };
+      header = 'Tasks you have completed:';
+      break;
+    default:
+      filters = { open_only: true };
+      header = 'Your open tasks:';
+  }
+
+  const { tasks, counts } = listTasksForActor(actor, filters);
+  return {
+    reply: describeTasks(tasks, header, counts),
+    intent,
+    meetingIds: [],
+    mutated: false,
+  };
+}
+
+/**
+ * "What tasks does Sarah have?" — mirrors get_employee_schedule: admins may ask
+ * about anyone, employees only about themselves (403 otherwise).
+ */
+function handleEmployeeTasks(actor: SchedulingActor, message: string): ChatbotReply {
+  const mentioned = resolveEmployeeIds(message);
+
+  if (mentioned.length > 1) {
+    return {
+      reply: 'Please ask about one employee at a time, e.g. "What tasks does Sarah have?"',
+      intent: 'employee_tasks',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  // Nobody named -> the caller is asking about their own workload.
+  const targetId = mentioned.length === 0 ? actor.id : mentioned[0];
+
+  if (actor.role !== 'admin' && targetId !== actor.id) {
+    // Thrown so the entry point reports the refusal, exactly like the
+    // scheduling service does for another employee's calendar.
+    throw new SchedulingError('You can only view your own tasks', 403);
+  }
+
+  const target = list_assignable_users().find((u) => u.id === targetId);
+  const header = targetId === actor.id ? 'Your open tasks:' : `${target?.name ?? 'That employee'}'s open tasks:`;
+
+  const { tasks, counts } = listTasksForActor(actor, {
+    assigned_to: targetId,
+    open_only: true,
+  });
+
+  return {
+    reply: describeTasks(tasks, header, counts),
+    intent: 'employee_tasks',
+    meetingIds: [],
+    mutated: false,
+  };
+}
+
+/** Task changes are deliberately done from the Tasks page — say so plainly. */
+function handleTaskAction(): ChatbotReply {
+  return {
+    reply:
+      'I keep tasks read-only. Create, complete, reschedule and delete them from the ' +
+      'Tasks page so the change lands on the task board itself.\n\n' +
+      'I can answer questions about them instead - try "What tasks are due today?", ' +
+      '"What is overdue?", "What did I complete?", "What are my high priority tasks?" ' +
+      'or (for admins) "What tasks does Sarah have?".',
+    intent: 'task_action',
+    meetingIds: [],
+    mutated: false,
+  };
 }
 
 // ==========================================
@@ -1024,6 +1216,15 @@ function helpReply(actor: SchedulingActor): ChatbotReply {
     'Show me meeting 3',
   ];
 
+  const taskExamples = [
+    'What are my tasks today?',
+    'What tasks are due tomorrow?',
+    'What tasks are overdue?',
+    'What is my next deadline?',
+    'What did I complete?',
+    'What are my high priority tasks?',
+  ];
+
   const crmExamples = [
     'How much profit are we making?',
     'How many clients do we have?',
@@ -1053,10 +1254,12 @@ function helpReply(actor: SchedulingActor): ChatbotReply {
 
   return {
     reply:
-      `Hi ${actor.name ?? 'there'} - I answer questions about your meetings and your CRM ` +
+      `Hi ${actor.name ?? 'there'} - I answer questions about your meetings, your tasks and your CRM ` +
       `numbers, using only the records you are authorized to see.\n\n` +
       `Meetings:\n${scheduleExamples.map((e) => `- ${e}`).join('\n')}\n\n` +
-      `CRM numbers:\n${crmExamples.map((e) => `- ${e}`).join('\n')}\n\n` +
+      `Tasks:\n${taskExamples.map((e) => `- ${e}`).join('\n')}` +
+      (actor.role === 'admin' ? '\n- What tasks does Sarah have?\n' : '\n') +
+      `\nCRM numbers:\n${crmExamples.map((e) => `- ${e}`).join('\n')}\n\n` +
       `Actions:\n${writeExamples.map((e) => `- ${e}`).join('\n')}`,
     intent: 'help',
     meetingIds: [],
@@ -1136,6 +1339,17 @@ export async function handleSchedulingMessage(
         return handleCrmTeam(actor);
       case 'my_meetings_upcoming':
         return handleUpcoming(actor);
+      case 'my_tasks':
+      case 'my_tasks_today':
+      case 'my_tasks_tomorrow':
+      case 'my_tasks_week':
+      case 'my_tasks_overdue':
+      case 'my_tasks_completed':
+        return handleMyTasks(actor, intent);
+      case 'employee_tasks':
+        return handleEmployeeTasks(actor, text);
+      case 'task_action':
+        return handleTaskAction();
       default:
         // Last chance: the message may name a client without using the word
         // "client" (e.g. "tell me about Marcus Sterling"). Resolve it against
@@ -1145,9 +1359,9 @@ export async function handleSchedulingMessage(
         }
         return {
           reply:
-            'I can answer questions about your meetings and your CRM numbers.\n\n' +
-            'Try: "what meetings do I have today", "how much revenue do we have", ' +
-            '"how many clients by status", or "show me <client name>".',
+            'I can answer questions about your meetings, your tasks and your CRM numbers.\n\n' +
+            'Try: "what meetings do I have today", "what tasks are due today", ' +
+            '"how much revenue do we have", "how many clients by status", or "show me <client name>".',
           intent: 'unknown',
           meetingIds: [],
           mutated: false,
@@ -1211,6 +1425,8 @@ export function suggestedQuestions(actor: SchedulingActor): string[] {
     'Show me my upcoming meetings',
   ];
 
+  const tasks = ['What are my tasks today?', 'What tasks are overdue?'];
+
   const business = [
     'How much profit are we making?',
     'How many clients by status?',
@@ -1218,11 +1434,19 @@ export function suggestedQuestions(actor: SchedulingActor): string[] {
   ];
 
   if (actor.role !== 'admin') {
-    return [...scheduling.slice(0, 2), business[0], 'Which clients am I handling?', business[2]];
+    return [
+      ...scheduling.slice(0, 2),
+      tasks[0],
+      business[0],
+      'Which clients am I handling?',
+      tasks[1],
+    ];
   }
 
   return [
     ...scheduling.slice(0, 2),
+    tasks[0],
+    tasks[1],
     business[0],
     business[1],
     'Team performance',

@@ -114,7 +114,8 @@ export interface Task {
   lead_company?: string | null;
   title: string;
   due_date: string;
-  status: 'pending' | 'completed';
+  /** `in_progress` was added alongside the existing pending/completed pair. */
+  status: 'pending' | 'in_progress' | 'completed';
   priority: 'low' | 'medium' | 'high';
   assigned_to?: number | null;
   assigned_to_name?: string | null;
