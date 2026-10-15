@@ -96,6 +96,17 @@ try {
   const finalTasks = finalList.data?.tasks || [];
   check('the deleted task is gone', !finalTasks.find((t) => t.id === throwawayId));
 
+  // ---- the honest/404 split ----
+  // A task that really is absent must still answer 404 (not the new 503); that
+  // distinction is what makes both messages trustworthy.
+  const missingId = 99999999;
+  const p404 = await api('PATCH', `/api/tasks/${missingId}`, { status: 'pending' });
+  check('a genuinely missing task still answers 404 on PATCH',
+    p404.status === 404, `status=${p404.status} ${p404.data?.error || ''}`);
+  const d404 = await api('DELETE', `/api/tasks/${missingId}`);
+  check('a genuinely missing task still answers 404 on DELETE',
+    d404.status === 404, `status=${d404.status} ${d404.data?.error || ''}`);
+
   const realAfter = finalTasks.find((t) => t.title === 'test final inshallah') || null;
   check('the real task is still on the board, unmodified',
     Boolean(realAfter) && JSON.stringify(realAfter) === JSON.stringify(realBefore),
