@@ -1,0 +1,27 @@
+Fix "Task not found" when opening or deleting a task you can see
+
+Editing or deleting a task often answered 404 "Task not found" even though the
+task was right there in the list — and because the delete never ran, the task
+came back on the next refresh, so it looked undeletable.
+
+Cause: GET /api/tasks refreshes from Supabase before it lists, but the
+single-task PATCH and DELETE handlers read the local sqlite with no refresh. On
+Vercel that local file is disposable per instance, so the row the user just
+clicked often existed only on the instance that rendered the board. Any request
+landing on a colder instance looked up a table that instance had never pulled
+and answered 404.
+
+Measured before the fix, against production, for one task that existed and was
+visible in the list:
+
+  PATCH burst of 24:  6 x 200,  18 x 404 "Task not found"
+  DELETE retries:     0 x 200, 12 x 404 "Task not found"
+
+Both handlers now call the same refreshTasks() the list does before looking the
+row up. On a cold instance lastPullAt is 0, so the pull always runs; on a warm
+one it is throttled, which is safe because that instance already has the row.
+
+Also corrected a false pass in scratch/autotask-verify.mjs: check 14 asserted
+GET /api/tasks/:id returned 200, but no such route exists — the SPA catch-all
+answers any unknown path with index.html and a 200, so it passed while proving
+nothing. It now confirms the row through the real list.

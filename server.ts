@@ -3426,6 +3426,14 @@ export async function createApp() {
     const user = req.user!;
     const { status, due_date, title, priority, assigned_to } = req.body;
 
+    // GET /api/tasks refreshes from Supabase before it lists anything, so the
+    // row the user just clicked may be one THIS instance has never pulled —
+    // the local sqlite is disposable per serverless instance. Look it up
+    // straight after a refresh, or editing/deleting a task that is plainly on
+    // screen answers 404 "Task not found" whenever the request lands on a
+    // colder instance than the one that rendered the board.
+    await refreshTasks();
+
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', [taskId]);
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
@@ -3514,6 +3522,12 @@ export async function createApp() {
   app.delete('/api/tasks/:id', authenticateToken, async (req: Request, res: Response) => {
     const taskId = Number(req.params.id);
     const user = req.user!;
+    // Same refresh the list does: the local sqlite is disposable per serverless
+    // instance, so a task that is on screen may not be in this instance's copy
+    // yet. Without it, deleting a visible task could answer 404 — and because
+    // the delete never ran, the task reappeared on the next refresh, which made
+    // it look undeletable.
+    await refreshTasks();
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', [taskId]);
     if (!task) {
       res.status(404).json({ error: 'Task not found' });

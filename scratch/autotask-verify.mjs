@@ -185,8 +185,16 @@ try {
     (completedTasks || []).some((t) => t.id === manualTaskId),
     `count=${completedTasks?.length}`
   );
-  const stillThere = await api('GET', `/api/tasks/${manualTaskId}`);
-  check('14 the completed row still exists on its own endpoint', stillThere.status === 200, `status=${stillThere.status}`);
+  // There is deliberately no GET /api/tasks/:id — the SPA catch-all answers
+  // any unknown path with index.html and a 200, so asserting on that status
+  // would pass while proving nothing. Confirm the row through the real list.
+  const stillThere = await api('GET', '/api/tasks?status=all');
+  const kept = (stillThere.data?.tasks || []).find((t) => t.id === manualTaskId);
+  check(
+    '14 the completed row is still stored (not deleted)',
+    Boolean(kept) && kept.status === 'completed',
+    JSON.stringify(kept && { id: kept.id, status: kept.status })
+  );
 
   // ---- 6. chatbot reads the live task list --------------------------------
   const reply1 = await askChatbot('What tasks do I have and when are they due?');
