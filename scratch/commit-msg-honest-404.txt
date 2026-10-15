@@ -1,0 +1,22 @@
+Only say "Task not found" when the task was actually checked for
+
+The single-task handlers now refresh from Supabase before looking a row up, so
+editing or deleting a visible task no longer404s on a cold instance. One path
+still reported the task as missing on the strength of a read that had failed:
+when the refresh itself threw (Supabase unreachable, pooler saturated), the
+error was swallowed, the local table stayed empty, and the handler answered
+404 "Task not found" — sending someone to look for data that was still stored.
+
+refreshTasks() now returns whether the reconciliation actually succeeded, and
+PATCH / DELETE use it to separate the two cases:
+
+  refresh ok, row absent   -> 404 "Task not found"      (true, unchanged)
+  refresh failed           -> 503 "… nothing was changed / was NOT deleted"
+
+So the 404 is now a statement about the data rather than about our ability to
+read it. Call sites that ignore the return value are unaffected, and local dev
+(where Supabase persistence is off, or the pull is simply skipped because the
+instance is not serverless) still resolves as before — the suites' genuine
+404 expectations (K2 patch a missing task, K3 delete a missing task) still pass.
+
+Suites: tasks 83/83 (K2/K3 still 404), autotask 29/29, tsc clean.

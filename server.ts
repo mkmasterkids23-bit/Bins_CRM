@@ -3439,10 +3439,20 @@ export async function createApp() {
     // straight after a refresh, or editing/deleting a task that is plainly on
     // screen answers 404 "Task not found" whenever the request lands on a
     // colder instance than the one that rendered the board.
-    await refreshTasks();
+    const synced = await refreshTasks();
 
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', [taskId]);
     if (!task) {
+      // "Task not found" must only ever mean we successfully asked the source
+      // of truth and the row genuinely was not there. When the refresh itself
+      // failed we cannot tell the two apart, and claiming the task is missing
+      // would send someone hunting for data that is still safely stored.
+      if (!synced) {
+        res.status(503).json({
+          error: 'Could not reach the task database — nothing was changed. Please try again.',
+        });
+        return;
+      }
       res.status(404).json({ error: 'Task not found' });
       return;
     }
@@ -3534,9 +3544,19 @@ export async function createApp() {
     // yet. Without it, deleting a visible task could answer 404 — and because
     // the delete never ran, the task reappeared on the next refresh, which made
     // it look undeletable.
-    await refreshTasks();
+    const synced = await refreshTasks();
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', [taskId]);
     if (!task) {
+      // A delete must never report "Task not found" on the strength of a read
+      // that failed: the task may be sitting there untouched, and someone who
+      // is told it is missing has no way to know otherwise. Only answer 404
+      // once we have actually confirmed the row is absent.
+      if (!synced) {
+        res.status(503).json({
+          error: 'Could not reach the task database — the task was NOT deleted. Please try again.',
+        });
+        return;
+      }
       res.status(404).json({ error: 'Task not found' });
       return;
     }
@@ -6258,12 +6278,23 @@ export async function createApp() {
    * overwritten — and a Supabase hiccup is logged and ignored so the tasks page
    * keeps working from whatever data this instance already has.
    */
-  async function refreshTasks(): Promise<void> {
-    if (!supabasePersistenceEnabled()) return;
+  /**
+   * Reconciles this instance's copy of the tasks with Supabase.
+   *
+   * Returns false only when that reconciliation actually FAILED. Callers that
+   * are about to tell someone their task does not exist need to distinguish
+   * "I asked and it was not there" from "I could not ask" — reporting the
+   * second as the first sends people hunting for data that is still stored
+   * safely.
+   */
+  async function refreshTasks(force = false): Promise<boolean> {
+    if (!supabasePersistenceEnabled()) return true;
     try {
-      await syncSupabaseTasksToSqlite();
+      await syncSupabaseTasksToSqlite(force);
+      return true;
     } catch (err: any) {
       console.error('[Tasks] Supabase refresh failed:', err?.message || err);
+      return false;
     }
   }
 
