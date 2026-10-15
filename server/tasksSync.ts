@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { queryAll, queryOne, runQuery } from './db.js';
 import { getPool, supabasePersistenceEnabled } from './supabaseStaffSync.js';
 
@@ -34,8 +35,11 @@ import { getPool, supabasePersistenceEnabled } from './supabaseStaffSync.js';
 // The prefix is part of the UUID text, so it MUST be a hexadecimal digit —
 // PostgreSQL rejects anything else ("invalid input syntax for type uuid").
 // a = seed auth users, b = public.users, c = public.clients, f = meetings;
-// 'd' is free, and no existing task row uses a deterministic shape (they were
-// imported with random UUIDs), so this cannot collide with stored data.
+// 'd' is free. Note that the derived shape is only unique *within one
+// instance's numbering*: every serverless instance starts its sqlite at 1, so
+// two instances (or one instance after a lost sync map) can both derive
+// `d…0001` for completely different tasks. That is why mirrorTaskToSupabase
+// verifies the candidate before using it — see freshTaskUuidFor().
 const TASK_PREFIX = 'd';
 const CLIENT_PREFIX = 'c';
 
@@ -393,6 +397,36 @@ export async function syncSupabaseTasksToSqlite(force = false): Promise<number> 
 }
 
 /**
+ * Chooses the Supabase id for a local task that has no sync-map entry yet.
+ *
+ * Local ids are ephemeral on serverless — the sqlite is rebuilt on every cold
+ * start — so `d…0001` can already belong to an entirely different task that
+ * this instance has never seen. That happens whenever the pull was skipped,
+ * failed, or dropped the row (e.g. its assignee was not resolvable yet): the
+ * local table looks empty, the next insert takes id 1, and the caller would
+ * otherwise upsert straight over the existing row and destroy it.
+ *
+ * So the derived id is checked before it is used, and a random one is minted
+ * when it is taken. The pull already copes with a remote id it cannot derive
+ * back — `mappedLocalTaskId` misses, the derived local id is rejected as
+ * taken, and it falls back to `nextLocalTaskId()` — so a random remote id is
+ * imported normally on the next sync instead of colliding.
+ */
+async function freshTaskUuidFor(localTaskId: number): Promise<string> {
+  const derived = hexUuid(TASK_PREFIX, localTaskId);
+  const taken = await getPool().query<{ id: string }>(
+    'SELECT id::text AS id FROM public.tasks WHERE id = $1',
+    [derived]
+  );
+  if (!taken.rows.length) return derived;
+  const minted = randomUUID();
+  console.warn(
+    `[Tasks] Local task ${localTaskId} would have reused Supabase id ${derived}, which already belongs to a different task; minting ${minted} instead of overwriting it.`
+  );
+  return minted;
+}
+
+/**
  * Mirrors one local task into Supabase. Idempotent: the remote row id comes
  * from the sync map, so repeated edits update the same row instead of piling up
  * duplicates; if there is no map yet the imported row is adopted by content.
@@ -438,7 +472,7 @@ export async function mirrorTaskToSupabase(localTaskId: number): Promise<void> {
       );
       return;
     }
-    remoteId = adopted ?? hexUuid(TASK_PREFIX, localTaskId);
+    remoteId = adopted ?? (await freshTaskUuidFor(localTaskId));
   }
 
   await getPool().query(
@@ -480,7 +514,11 @@ export async function deleteTaskInSupabase(localTaskId: number, localRow?: Local
       : null;
     const leadUuid = await clientUuidForLead(localRow.lead_id);
     const adopted = await adoptRemoteTask(localRow, assigneeAuth, leadUuid);
-    if (typeof adopted === 'string') remoteId = adopted;
+    // 'ambiguous' is a string too, and passing it to a uuid column would make
+    // Postgres throw and leave the row behind; when we cannot tell WHICH row
+    // this task is, the safe answer is to delete nothing rather than the wrong
+    // thing.
+    if (typeof adopted === 'string' && adopted !== 'ambiguous') remoteId = adopted;
   }
 
   if (remoteId) {

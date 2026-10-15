@@ -1,0 +1,43 @@
+Never overwrite an existing task when a fresh instance creates one
+
+Follow-on to the "Task not found" fix, found while verifying it in production.
+
+GET /api/tasks can legitimately come back empty on a cold serverless instance —
+the pull may have failed, or been skipped because the row's assignee was not
+resolvable yet. The local sqlite then numbers its next insert from 1, and
+mirrorTaskToSupabase derived the Supabase id from that local id
+(`d…0001`) before upserting with ON CONFLICT DO UPDATE. When a real task already
+occupied that uuid, creating a task would silently replace it.
+
+Reproduced the precondition during verification: after a burst of requests had
+exhausted the session pooler, GET /api/tasks returned 0 rows while Supabase held
+one task, and the next task created took local id 1 — one failed push away from
+destroying it.
+
+  server/tasksSync.ts
+   - freshTaskUuidFor(): checks the derived uuid before using it and mints a
+     random one when it is already taken, logging why. The pull already copes
+     with a remote id it cannot derive back (mappedLocalTaskId misses, the
+     derived local id is rejected as taken, nextLocalTaskId() is used), so a
+     random remote id is imported normally instead of colliding.
+   - deleteTaskInSupabase(): adoptRemoteTask returns the string 'ambiguous',
+     which was being passed to a uuid column and would make Postgres throw,
+     leaving the remote row behind to resurrect the task. It now deletes nothing
+     when it cannot tell which row this is — never the wrong one.
+   - TASK_PREFIX comment no longer claims the derived shape cannot collide; with
+     every instance numbering from 1, it can.
+
+  server.ts
+   - POST /api/tasks pulls before inserting, so local ids are aligned with
+     Supabase and the duplicate guard reads a complete table.
+
+  scratch/autotask-verify.mjs
+   - Checks 18/19/21 asserted that Supabase held *exactly one* task and was
+     *empty* after cleanup — written when the task set was deliberately empty.
+     Now that the CRM holds real human-created tasks they fail for the wrong
+     reason. They snapshot a baseline before the test creates anything and
+     assert on the delta: exactly one row added, every pre-existing row
+     byte-identical afterwards, no residue from this test.
+
+Local suites: tasks-sync 24/24, tasks 83/83, autotask 29/29, tsc + vite clean.
+Supabase left holding exactly the one pre-existing task throughout.

@@ -3370,6 +3370,13 @@ export async function createApp() {
     const taskPriority = ['high', 'medium', 'low'].includes(priority) ? priority : 'medium';
     const effectiveContactId = contact_id ? Number(contact_id) : (leadRow?.contact_id || null);
 
+    // Pull before inserting. This instance's sqlite may have been rebuilt since
+    // the Supabase rows were numbered, so without this the new task takes a
+    // local id that is already spoken for remotely — and both the duplicate
+    // guard below and the mirror's id derivation would be working from a
+    // half-empty table.
+    await refreshTasks();
+
     // Duplicate guard: an identical (lead, title, assignee) pending task created
     // within the last 10 seconds is treated as a double-submit and returns the
     // existing row instead of inserting a second copy. This makes task creation

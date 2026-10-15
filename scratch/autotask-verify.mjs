@@ -151,6 +151,28 @@ try {
   }
 
   // ---- 4. a task a person creates -----------------------------------------
+  // Supabase is not empty in general: the CRM now holds real, human-created
+  // tasks that must survive this run byte-for-byte. Snapshot them first so the
+  // checks below assert on the DELTA this test introduces, instead of
+  // pretending the whole table starts empty and "failing" whenever someone has
+  // legitimately added work.
+  let sbBaseline = [];
+  if (DSN) {
+    const pg = (await import('pg')).default;
+    const sql = new pg.Client({ connectionString: DSN, connectionTimeoutMillis: 15000 });
+    await sql.connect();
+    try {
+      sbBaseline = (
+        await sql.query(
+          'SELECT title, status, due_date::text AS due, priority FROM public.tasks ORDER BY title, due_date'
+        )
+      ).rows;
+    } finally {
+      await sql.end();
+    }
+    console.log(`  (Supabase baseline: ${sbBaseline.length} pre-existing task(s))`);
+  }
+
   const created = await api('POST', '/api/tasks', {
     lead_id: leadId,
     title: `${P} Manual Task`,
@@ -220,12 +242,23 @@ try {
     const sql = new pg.Client({ connectionString: DSN, connectionTimeoutMillis: 15000 });
     await sql.connect();
     try {
-      const rows = (await sql.query('SELECT title, status, due_date::text AS due, priority FROM public.tasks')).rows;
-      check('18 Supabase holds exactly the one manually created task', rows.length === 1, JSON.stringify(rows));
+      const rows = (
+        await sql.query(
+          'SELECT title, status, due_date::text AS due, priority FROM public.tasks ORDER BY title, due_date'
+        )
+      ).rows;
+      const mine = rows.filter((r) => r.title === `${P} Manual Task`);
+      const others = rows.filter((r) => r.title !== `${P} Manual Task`);
+      check('18 creating the task added exactly one Supabase row', mine.length === 1, JSON.stringify(mine));
       check(
-        '19 that row matches what the CRM shows',
-        rows.length === 1 && rows[0].title === `${P} Manual Task` && rows[0].due === '2026-12-24',
-        JSON.stringify(rows[0])
+        '19 every pre-existing Supabase task is untouched',
+        JSON.stringify(others) === JSON.stringify(sbBaseline),
+        JSON.stringify(others)
+      );
+      check(
+        '19b the new row matches what the CRM shows',
+        mine.length === 1 && mine[0].due === '2026-12-24' && mine[0].priority === 'high' && mine[0].status === 'completed',
+        JSON.stringify(mine[0])
       );
     } finally {
       await sql.end();
@@ -241,8 +274,14 @@ try {
     const sql = new pg.Client({ connectionString: DSN, connectionTimeoutMillis: 15000 });
     await sql.connect();
     try {
-      const c = Number((await sql.query('SELECT COUNT(*)::int AS c FROM public.tasks')).rows[0].c);
-      check('21 Supabase is empty too', c === 0, `count=${c}`);
+      const rows = (await sql.query('SELECT title FROM public.tasks ORDER BY title')).rows;
+      const leftover = rows.filter((r) => String(r.title).startsWith(P));
+      check('21 the test task left no Supabase residue', leftover.length === 0, JSON.stringify(leftover));
+      check(
+        '21b the pre-existing Supabase tasks survived the delete',
+        rows.length === sbBaseline.length,
+        `count=${rows.length} baseline=${sbBaseline.length}`
+      );
     } finally {
       await sql.end();
     }
