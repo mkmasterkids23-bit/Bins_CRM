@@ -77,13 +77,13 @@ function uuidLocalId(uuid: string, prefix: string, base: 16 | 10): number | null
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function localEmail(localId: number): string | null {
+export function localEmail(localId: number): string | null {
   return (
     queryOne<{ email: string }>('SELECT email FROM users WHERE id = ?', [localId])?.email?.toLowerCase() ??
     null
   );
 }
-function localIdByEmail(email: string | null | undefined): number | null {
+export function localIdByEmail(email: string | null | undefined): number | null {
   if (!email) return null;
   return (
     queryOne<{ id: number }>('SELECT id FROM users WHERE lower(email) = lower(?)', [email])?.id ?? null
@@ -91,7 +91,7 @@ function localIdByEmail(email: string | null | undefined): number | null {
 }
 
 /** local user id -> auth.users uuid (via public.users by email). */
-async function authIdsForEmails(emails: string[]): Promise<Map<string, string>> {
+export async function authIdsForEmails(emails: string[]): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   const unique = [...new Set(emails.filter(Boolean).map((e) => e.toLowerCase()))];
   if (!unique.length) return map;
@@ -105,7 +105,7 @@ async function authIdsForEmails(emails: string[]): Promise<Map<string, string>> 
   return map;
 }
 
-function taskMapping(localId: number): string | null {
+export function taskMapping(localId: number): string | null {
   return (
     queryOne<{ remote_id: string }>(
       `SELECT remote_id FROM supabase_sync_ids WHERE entity = 'task' AND local_id = ?`,
@@ -113,7 +113,7 @@ function taskMapping(localId: number): string | null {
     )?.remote_id ?? null
   );
 }
-function mappedLocalTaskId(remoteId: string): number | null {
+export function mappedLocalTaskId(remoteId: string): number | null {
   const row = queryOne<{ local_id: number }>(
     `SELECT local_id FROM supabase_sync_ids WHERE entity = 'task' AND remote_id = ?`,
     [remoteId]
@@ -194,7 +194,7 @@ const toIso = (value: unknown): string | null =>
   value instanceof Date ? value.toISOString() : value == null ? null : String(value);
 
 /** Supabase clients uuid for a local lead, preferring the deterministic layout then falling back to name. */
-async function clientUuidForLead(localLeadId: number | null): Promise<string | null> {
+export async function clientUuidForLead(localLeadId: number | null): Promise<string | null> {
   if (!localLeadId) return null;
   const candidates = [hexUuid(CLIENT_PREFIX, localLeadId), decUuid(CLIENT_PREFIX, localLeadId)];
   const res = await getPool().query<{ id: string }>(
@@ -218,7 +218,7 @@ async function clientUuidForLead(localLeadId: number | null): Promise<string | n
  * task to an unrelated company. An ambiguous or missing name leaves the task
  * unlinked rather than misplaced.
  */
-function leadIdForClient(remoteUuid: string | null, clientName: string | null): number | null {
+export function leadIdForClient(remoteUuid: string | null, clientName: string | null): number | null {
   if (!clientName) return null;
   const rows = queryAll<{ id: number }>(
     `SELECT id FROM leads WHERE lower(trim(name)) = lower(trim(?)) AND deleted_at IS NULL`,

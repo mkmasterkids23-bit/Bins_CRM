@@ -169,12 +169,19 @@ export interface ActivityNote {
 export interface Notification {
   id: number;
   user_id: number;
-  lead_id: number;
+  /** Null for a task or meeting that is not tied to a client. */
+  lead_id: number | null;
+  meeting_id?: number | null;
+  task_id?: number | null;
+  /** What the notification is about; drives the icon and where a click goes. */
+  type?: 'lead' | 'client' | 'task' | 'meeting' | 'complaint' | 'assignment';
   message: string;
   is_read: number;
   created_at: string;
   lead_name?: string | null;
   lead_company?: string | null;
+  meeting_title?: string | null;
+  task_title?: string | null;
 }
 
 export interface AssignmentRule {

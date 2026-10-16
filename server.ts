@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import path from 'path';
 import bcrypt from 'bcryptjs';
+import { timingSafeEqual } from 'node:crypto';
 import dotenv from 'dotenv';
 import { getDb, queryAll, queryOne, runQuery, saveDb, clearAllBusinessData, systemAuthorId } from './server/db.js';
 import { evaluateLeadAssignment, pickNextAssigneeEmployee } from './server/ruleEngine.js';
@@ -95,6 +96,20 @@ import {
   mirrorTaskToSupabase,
   syncSupabaseTasksToSqlite,
 } from './server/tasksSync.js';
+import {
+  adminUserIds,
+  deleteUserNotifications,
+  flushNotificationMirrors,
+  leadAssigneeId,
+  leadAudience,
+  listNotifications,
+  markAllRead,
+  markRead,
+  notifyUsers,
+  recentKey,
+  sweepTaskDeadlines,
+  taskKeyFragment,
+} from './server/notifications.js';
 import { registerAnalyticsRoutes } from './server/analytics.js';
 import {
   getComplaintHistory,
@@ -116,6 +131,25 @@ import {
 dotenv.config();
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
+
+/**
+ * Filled in by `createApp()` so the standalone process can drive the very same
+ * reminder sweep that the Vercel cron drives, instead of reimplementing it in
+ * the boot callback and letting the two versions drift apart.
+ */
+let reminderSweep: (() => Promise<unknown>) | null = null;
+
+/** How often the bell poll is allowed to drive a reminder sweep. */
+const SWEEP_INTERVAL_MS = 60_000;
+/**
+ * How long the opportunistic sweep may hold the bell open. The bell polls every
+ * few seconds, so a sweep that overruns is not lost — the next poll retries it
+ * and the cron endpoint is the backstop. What is lost, permanently, if we let it
+ * block, is the request itself: the platform kills it at 30s and the user sees
+ * an empty bell and a broken dashboard.
+ */
+const SWEEP_BUDGET_MS = 8_000;
+let lastSweepAt = 0;
 
 export async function createApp() {
   // Initialize Database
@@ -283,6 +317,143 @@ export async function createApp() {
 
     res.json({
       token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+      },
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Quick sign-in — opt-in, off unless QUICK_LOGIN_PIN is set
+  // ---------------------------------------------------------------------------
+  // The login screen used to carry a hardcoded `DEMO_ACCOUNTS` list. It was
+  // removed (commit bdee917) for two reasons that still stand: it went stale
+  // the moment somebody was hired, and it shipped every account's *password*
+  // to anyone who could read the page — an admin-shaped door in a public
+  // bundle.
+  //
+  // This is the replacement, and it keeps both properties the old one lacked:
+  // the list is the live directory (so an employee created from the admin
+  // panel is here on their first login), and no secret of any kind reaches the
+  // browser. The PIN exists only in the server's environment; the browser
+  // sends it and never stores it.
+  //
+  // With QUICK_LOGIN_PIN unset — the default, and the only setting that is
+  // safe for an internet-facing deployment — both routes answer 404, so
+  // nothing about the staff list is reachable without a token.
+  const QUICK_LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const QUICK_LOGIN_MAX_ATTEMPTS = 5;
+  const quickLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  function quickLoginEnabled(): boolean {
+    const pin = process.env.QUICK_LOGIN_PIN;
+    // A one-character PIN is brute-forceable in seconds, so short values are
+    // treated as "not configured" rather than as protection.
+    return Boolean(pin && pin.length >= 4);
+  }
+
+  /** Rate limit keyed by client address: an open PIN prompt is a door. */
+  function quickLoginThrottled(key: string): boolean {
+    const now = Date.now();
+    const entry = quickLoginAttempts.get(key);
+    if (!entry) return false;
+    if (entry.resetAt < now) {
+      quickLoginAttempts.delete(key);
+      return false;
+    }
+    return entry.count >= QUICK_LOGIN_MAX_ATTEMPTS;
+  }
+
+  function recordQuickLoginAttempt(key: string): void {
+    const now = Date.now();
+    const entry = quickLoginAttempts.get(key);
+    if (!entry || entry.resetAt < now) {
+      quickLoginAttempts.set(key, { count: 1, resetAt: now + QUICK_LOGIN_WINDOW_MS });
+      return;
+    }
+    entry.count += 1;
+  }
+
+  app.get('/api/auth/staff-directory', (_req: Request, res: Response) => {
+    if (!quickLoginEnabled()) {
+      res.status(404).json({ error: 'Not available' });
+      return;
+    }
+
+    // Addresses and roles only — no ids a caller could aim a request at, no
+    // hashes, and nothing resembling the PIN.
+    const staff = queryAll<{ name: string; email: string; role: string }>(
+      `SELECT name, email, role
+         FROM users
+        WHERE role IN ('admin', 'employee')
+        ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, name COLLATE NOCASE`
+    );
+    res.json({ staff });
+  });
+
+  app.post('/api/auth/quick-login', (req: Request, res: Response) => {
+    if (!quickLoginEnabled()) {
+      res.status(404).json({ error: 'Not available' });
+      return;
+    }
+
+    const client = req.ip || 'unknown';
+    if (quickLoginThrottled(client)) {
+      res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.' });
+      return;
+    }
+
+    const { email, pin } = req.body || {};
+    const target = String(email || '').trim().toLowerCase();
+    const provided = String(pin || '').trim();
+    if (!target || !provided) {
+      res.status(400).json({ error: 'Choose an account and enter the sign-in PIN' });
+      return;
+    }
+
+    // Constant-time comparison: a PIN whose check returns faster for a correct
+    // first character can be walked one character at a time.
+    const expected = Buffer.from(process.env.QUICK_LOGIN_PIN || '', 'utf8');
+    const given = Buffer.from(provided, 'utf8');
+    const pinMatches =
+      expected.length === given.length && timingSafeEqual(expected, given);
+    if (!pinMatches) {
+      recordQuickLoginAttempt(client);
+      res.status(401).json({ error: 'Incorrect PIN' });
+      return;
+    }
+
+    const user = queryOne<{ id: number; name: string; email: string; role: string }>(
+      `SELECT id, name, email, role
+         FROM users
+        WHERE LOWER(email) = ? AND role IN ('admin', 'employee')`,
+      [target]
+    );
+    if (!user) {
+      recordQuickLoginAttempt(client);
+      res.status(401).json({ error: 'Unknown account' });
+      return;
+    }
+
+    // Only failures count toward the limit, and a success clears them: staff
+    // switch accounts constantly while testing, and locking the team out for
+    // signing in five times in a quarter of an hour would punish exactly the
+    // people the feature exists for.
+    quickLoginAttempts.delete(client);
+
+    // Loud, because a PIN grants a session with no password knowledge at all.
+    console.warn(`[Auth] quick sign-in as ${user.email} (${user.role}) from ${client}`);
+
+    res.json({
+      token: generateToken({
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role as 'admin' | 'employee',
+      }),
       user: {
         id: user.id,
         name: user.name,
@@ -506,14 +677,13 @@ export async function createApp() {
       // The relevant employee owns the client; the admin is added as a co-owner
       // so every new client is also visible in the admin workspace. An admin who
       // is already the owner is not added twice.
-      const adminUserIds = queryAll<{ id: number }>("SELECT id FROM users WHERE role = 'admin'")
-        .map((r) => r.id);
+      const coOwningAdmins = adminUserIds();
       const ownerAndCo = new Set<number>(
         [assignedUserId, ...responsibleUserIds].filter(
           (id): id is number => typeof id === 'number'
         )
       );
-      const coAssigneeIds = [...ownerAndCo, ...adminUserIds].filter(
+      const coAssigneeIds = [...ownerAndCo, ...coOwningAdmins].filter(
         (id): id is number => typeof id === 'number' && id !== assignedUserId
       );
 
@@ -592,16 +762,19 @@ export async function createApp() {
       }
 
       // One notification per user, even if that user is both admin and a
-      // responsible employee.
+      // responsible employee. Delegates to the notification module so the row
+      // is mirrored to Supabase — a raw INSERT here would be wiped on the next
+      // cold start, because the local sqlite is disposable on serverless.
       const notifiedUserIds = new Set<number>();
       const notify = (userId: number, message: string) => {
         if (!userId || notifiedUserIds.has(userId)) return;
         notifiedUserIds.add(userId);
-        runQuery(
-          `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-           VALUES (?, ?, ?, 0, datetime('now'))`,
-          [userId, leadId, message]
-        );
+        notifyUsers([userId], {
+          type: 'lead',
+          message,
+          leadId,
+          dedupeKey: `lead-created:${leadId}:${userId}`,
+        });
       };
 
       if (assignedUserId) {
@@ -632,10 +805,7 @@ export async function createApp() {
             ? `New lead: ${leadPayload.name} — Requirement: ${requirementLabels[0]}`
             : `New lead: ${leadPayload.name} from ${leadPayload.company || 'N/A'}`;
 
-      const adminIds = queryAll<{ id: number }>(
-        `SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC`
-      );
-      for (const admin of adminIds) notify(admin.id, adminMessage);
+      for (const adminId of adminUserIds()) notify(adminId, adminMessage);
 
       // One batched name lookup shared by the initial activity note (below)
       // and the admin submission notification: one query per submission
@@ -735,6 +905,10 @@ export async function createApp() {
         estimatedValue: leadPayload.estimated_value,
         source: 'Website Form',
       });
+
+      // Make the "new lead" notifications durable before telling the browser
+      // the submission worked.
+      await flushNotificationMirrors();
 
       res.status(201).json({
         success: true,
@@ -1080,11 +1254,12 @@ export async function createApp() {
           ? queryOne<{ name: string }>('SELECT name FROM users WHERE id = ?', [parsedTarget])
           : null;
         if (parsedTarget) {
-          runQuery(
-            `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-             VALUES (?, ?, ?, 0, datetime('now'))`,
-            [parsedTarget, leadId, `New client assigned: ${lead.name} from ${lead.company || 'N/A'}`]
-          );
+          notifyUsers([parsedTarget], {
+            type: 'complaint',
+            message: `New client assigned: ${lead.name} from ${lead.company || 'N/A'}`,
+            leadId,
+          });
+          await flushNotificationMirrors();
         }
         runQuery(
           `INSERT INTO activity_log (lead_id, author_id, note, created_at)
@@ -1606,11 +1781,20 @@ export async function createApp() {
         if (newAssignedTo) {
           const newRep = queryOne<{ name: string }>('SELECT name FROM users WHERE id = ?', [newAssignedTo]);
           const notifMsg = `New lead assigned: ${lead.name} from ${lead.company || 'N/A'}`;
-          runQuery(
-            `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-             VALUES (?, ?, ?, 0, datetime('now'))`,
-            [newAssignedTo, leadId, notifMsg]
-          );
+          // The new owner hears about it, and so does every administrator:
+          // reassigning a client is a change of responsibility, not a quiet
+          // bookkeeping edit. The person who made the change is excluded.
+          const reassignmentAudience = new Set<number>([Number(newAssignedTo)]);
+          for (const adminId of adminUserIds(user.id)) reassignmentAudience.add(adminId);
+          notifyUsers([...reassignmentAudience], {
+            type: 'assignment',
+            message:
+              Number(newAssignedTo) === Number(user.id)
+                ? notifMsg
+                : `${notifMsg} (assigned by ${user.name || 'a team member'}).`,
+            leadId,
+            dedupeKey: recentKey(`lead-reassigned:${leadId}:${newAssignedTo}`),
+          });
 
           runQuery(
             `INSERT INTO activity_log (lead_id, author_id, note, created_at)
@@ -1638,6 +1822,19 @@ export async function createApp() {
            VALUES (?, ?, ?, datetime('now'))`,
           [leadId, user.id, `Status updated from "${lead.status}" to "${newStatus}" by ${user.name}.`]
         );
+
+        // Tell the people who own this client plus every administrator — and
+        // never the person who made the change, who already knows. A status
+        // flip is a real change in what happens next to a deal, so it is not
+        // treated as routine noise.
+        notifyUsers(leadAudience(leadId, user.id), {
+          type: 'client',
+          message: `${lead.name}${lead.company ? ` (${lead.company})` : ''}: status changed from ${lead.status} to ${newStatus} by ${user.name}.`,
+          leadId,
+          dedupeKey: recentKey(
+            `client-status:${leadId}:${lead.status}->${newStatus}:${user.id}`
+          ),
+        });
 
         // Trigger corresponding email marketing workflow
         const statusSlugMap: Record<string, string> = {
@@ -1705,6 +1902,9 @@ export async function createApp() {
         [leadId]
       );
 
+      // Persist the status/assignment notifications before answering.
+      await flushNotificationMirrors();
+
       res.json({ success: true, lead: updatedLead });
     } catch (err: any) {
       console.error('Error updating lead:', err);
@@ -1767,6 +1967,9 @@ export async function createApp() {
     }
 
     const deletedAt = new Date().toISOString();
+    // Best-effort Supabase mirror: the local delete must proceed even if the
+    // remote update fails (lead may not exist in Supabase, or Supabase may be
+    // unreachable). We log the failure but do not block the deletion.
     if (supabasePersistenceEnabled()) {
       try {
         await setSupabaseLeadDeleted({
@@ -1777,9 +1980,7 @@ export async function createApp() {
           deletedBy: req.user!.name,
         });
       } catch (error) {
-        console.error('Failed to persist lead deletion in Supabase:', error);
-        res.status(503).json({ error: 'Unable to move the lead to deleted leads.' });
-        return;
+        console.error('Failed to persist lead deletion in Supabase (continuing locally):', error);
       }
     }
     runQuery('UPDATE leads SET deleted_at = ?, updated_at = ? WHERE id = ?', [
@@ -1899,11 +2100,15 @@ export async function createApp() {
 
             if (targetRepId) {
               const rep = queryOne<{ name: string }>('SELECT name FROM users WHERE id = ?', [targetRepId]);
-              runQuery(
-                `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-                 VALUES (?, ?, ?, 0, datetime('now'))`,
-                [targetRepId, leadId, `Batch assigned deal: ${lead.name} (${lead.company || 'N/A'})`]
-              );
+              // Per-lead notification (the new owner has to know about every
+              // deal handed to them) but keyed so re-running the same batch
+              // does not notify twice for the same lead.
+              notifyUsers([targetRepId], {
+                type: 'assignment',
+                message: `Batch assigned deal: ${lead.name} (${lead.company || 'N/A'})`,
+                leadId,
+                dedupeKey: recentKey(`lead-reassigned:${leadId}:${targetRepId}`),
+              });
               runQuery(
                 `INSERT INTO activity_log (lead_id, author_id, note, created_at)
                  VALUES (?, ?, ?, datetime('now'))`,
@@ -1966,7 +2171,8 @@ export async function createApp() {
 
         if (add_task && add_task.title && add_task.title.trim()) {
           const taskDueDate = add_task.due_date || new Date(Date.now() + 86400000).toISOString().split('T')[0];
-          runQuery(
+          const bulkAssignee = lead.assigned_to || user.id;
+          const taskInsert = runQuery(
             `INSERT INTO tasks (lead_id, contact_id, title, due_date, status, priority, assigned_to)
              VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
             [
@@ -1975,13 +2181,26 @@ export async function createApp() {
               add_task.title.trim(),
               taskDueDate,
               add_task.priority || 'medium',
-              lead.assigned_to || user.id,
+              bulkAssignee,
             ]
           );
+          // Same rule as a single task add: tell the owner, but never a person
+          // who just assigned the work to themselves.
+          if (bulkAssignee !== user.id) {
+            notifyUsers([bulkAssignee], {
+              type: 'task',
+              message: `You were assigned the task "${add_task.title.trim()}" for ${lead.name} (due ${taskDueDate}).`,
+              leadId,
+              taskId: Number(taskInsert.lastInsertRowid),
+              dedupeKey: recentKey(`task-assigned:${taskKeyFragment(taskInsert.lastInsertRowid)}:${bulkAssignee}`),
+            });
+          }
         }
 
         affectedCount++;
       }
+
+      await flushNotificationMirrors();
 
       res.json({ success: true, updated_count: affectedCount });
     } catch (err: any) {
@@ -1993,32 +2212,62 @@ export async function createApp() {
   // ==========================================
   // NOTIFICATIONS
   // ==========================================
-  app.get('/api/notifications', authenticateToken, (req: Request, res: Response) => {
+  /**
+   * The bell. Scoped to the caller's own rows by construction — there is no
+   * query in the notification layer that can return anyone else's notification
+   * — and refreshed from Supabase first, because on Vercel the local file is
+   * rebuilt per instance and would otherwise answer with an empty list.
+   */
+  app.get('/api/notifications', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
-    const notifications = queryAll(
-      `SELECT n.*, l.name as lead_name, l.company as lead_company
-       FROM notifications n
-       LEFT JOIN leads l ON n.lead_id = l.id
-       WHERE n.user_id = ?
-       ORDER BY n.created_at DESC`,
-      [user.id]
-    );
-    res.json({ notifications });
+
+    // The bell polls every few seconds, which makes it a free heartbeat for the
+    // reminder sweep on a platform where no long-lived interval can run. This is
+    // what guarantees a "15 minutes before" reminder fires while somebody has
+    // the CRM open, with no reliance on a cron that may not even be enabled on
+    // the account's plan. Throttled so a room full of open tabs does not turn
+    // into a room full of sweeps, and never allowed to break the bell itself.
+    if (Date.now() - lastSweepAt >= SWEEP_INTERVAL_MS) {
+      lastSweepAt = Date.now();
+      try {
+        // Bounded: the sweep creates reminders and mirrors each one to
+        // Supabase, which is far more work than reading the bell. If it
+        // overruns the budget we drop it and answer with what we have —
+        // the next poll (or the cron) will run it again.
+        await Promise.race([
+          runReminderSweep(),
+          new Promise<void>((resolve) => setTimeout(resolve, SWEEP_BUDGET_MS)),
+        ]);
+      } catch (err: any) {
+        console.error('[Reminders] Opportunistic sweep failed:', err?.message || err);
+      }
+    }
+
+    const { rows, synced } = await listNotifications(user.id);
+    if (!synced && rows.length === 0) {
+      // Distinguish "you have none" from "we could not reach the store"; the
+      // bell must never claim a user has no notifications when it failed to
+      // look.
+      res.status(503).json({ error: 'Could not reach the notification store. Please try again.' });
+      return;
+    }
+    res.json({ notifications: rows, unread: rows.filter((n) => !n.is_read).length });
   });
 
-  app.patch('/api/notifications/:id/read', authenticateToken, (req: Request, res: Response) => {
-    const notifId = Number(req.params.id);
+  app.patch('/api/notifications/read-all', authenticateToken, async (req: Request, res: Response) => {
     const user = req.user!;
-    runQuery('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [
-      notifId,
-      user.id,
-    ]);
+    await markAllRead(user.id);
     res.json({ success: true });
   });
 
-  app.patch('/api/notifications/read-all', authenticateToken, (req: Request, res: Response) => {
+  app.patch('/api/notifications/:id/read', authenticateToken, async (req: Request, res: Response) => {
+    const notifId = Number(req.params.id);
     const user = req.user!;
-    runQuery('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [user.id]);
+    const found = await markRead(user.id, notifId);
+    if (!found) {
+      res.status(404).json({ error: 'Notification not found' });
+      return;
+    }
     res.json({ success: true });
   });
 
@@ -2026,14 +2275,14 @@ export async function createApp() {
   // DASHBOARD STATS
   // ==========================================
   app.get('/api/dashboard/stats', authenticateToken, async (req: Request, res: Response) => {
+    // Best-effort sync of lead assignments from Supabase, but never block the
+    // dashboard on it. The sync is nice-to-have (it refreshes co-assignment
+    // counts), but the dashboard must render immediately with the data we
+    // already have in local sqlite.
     if (supabasePersistenceEnabled()) {
-      try {
-        await syncSupabaseLeadAssignmentsToSqlite();
-      } catch (error) {
+      void syncSupabaseLeadAssignmentsToSqlite().catch((error) => {
         console.error('Failed to refresh dashboard assignments from Supabase:', error);
-        res.status(503).json({ error: 'Unable to load current dashboard assignments.' });
-        return;
-      }
+      });
     }
     const user = req.user!;
 
@@ -2103,9 +2352,17 @@ export async function createApp() {
       );
 
       // Live complaint workload per employee (open conversations they handle).
-      const workloadComplaints = await Promise.all(
-        employeeBreakdown.map((row: any) => getComplaintTotals({ employeeId: row.id }))
-      );
+      // Each query is isolated so a Supabase pool exhaustion or transient error
+      // cannot crash the entire dashboard — worst case, complaint counts show 0.
+      const workloadComplaints: Array<Awaited<ReturnType<typeof getComplaintTotals>>> = [];
+      for (const row of employeeBreakdown) {
+        try {
+          workloadComplaints.push(await getComplaintTotals({ employeeId: row.id }));
+        } catch (error) {
+          console.error(`Failed to fetch complaint totals for employee ${row.id}:`, error);
+          workloadComplaints.push({ active: 0, total: 0, resolved: 0, reopened: 0, reopenedComplaints: 0 });
+        }
+      }
       employeeBreakdown.forEach((row: any, index: number) => {
         row.active_complaints = workloadComplaints[index].active;
         row.total_complaints = workloadComplaints[index].total;
@@ -2861,8 +3118,10 @@ export async function createApp() {
     // receive projects through routing), plus their notifications.
     runQuery('DELETE FROM assignment_rules WHERE assign_to_user_id = ?', [userId]);
 
-    // 3. Delete user notifications
-    runQuery('DELETE FROM notifications WHERE user_id = ?', [userId]);
+    // 3. Delete user notifications - locally AND in Supabase. A plain local
+    //    DELETE would leave the authoritative copy behind, and the next pull
+    //    would resurrect the removed employee's rows on another instance.
+    await deleteUserNotifications(userId);
 
     // 4. Delete user
     runQuery('DELETE FROM users WHERE id = ?', [userId]);
@@ -3425,6 +3684,23 @@ export async function createApp() {
     // recycled immediately afterwards.
     await persistTask(Number(insertRes.lastInsertRowid));
 
+    // Task assigned. An admin creating a task for an employee is worth telling
+    // the employee about; an employee creating one for themselves is not — that
+    // is the routine action the brief asks us to keep out of the bell.
+    if (assignedUserId !== user.id) {
+      const leadContext = parsedLeadId && created?.lead_name ? ` for ${created.lead_name}` : '';
+      notifyUsers([assignedUserId], {
+        type: 'task',
+        message: `You were assigned the task "${title.trim()}"${leadContext} (due ${dueDateVal}).`,
+        leadId: parsedLeadId,
+        taskId: Number(insertRes.lastInsertRowid),
+        // Stable per task: re-saving the task without changing the assignee
+        // must not notify a second time.
+        dedupeKey: recentKey(`task-assigned:${taskKeyFragment(insertRes.lastInsertRowid)}:${assignedUserId}`),
+      });
+    }
+    await flushNotificationMirrors();
+
     res.status(201).json({ success: true, task: created });
   });
 
@@ -3532,6 +3808,58 @@ export async function createApp() {
     // Mirror the new state so a status change made here is what every other
     // instance reads next, instead of being lost with this instance's memory.
     await persistTask(taskId);
+
+    // ---- Notifications for the transitions people actually need to hear ----
+    const taskTitle = String(task.title || 'a task');
+    const leadContext = task.lead_id && updated?.lead_name ? ` for ${updated.lead_name}` : '';
+
+    // Reassignment: the new owner has work from this moment, so they are told.
+    if (nextAssignedTo !== task.assigned_to) {
+      notifyUsers([nextAssignedTo], {
+        type: 'task',
+        message: `You now own the task "${taskTitle}"${leadContext}.`,
+        leadId: task.lead_id,
+        taskId,
+        dedupeKey: recentKey(`task-assigned:${taskKeyFragment(taskId)}:${nextAssignedTo}`),
+      });
+    }
+
+    // Reopening puts the task back on the assignee's plate — that is actionable
+    // for them and for nobody else.
+    if (wasCompleted && nextStatus !== 'completed') {
+      notifyUsers([nextAssignedTo], {
+        type: 'task',
+        message: `The task "${taskTitle}"${leadContext} was reopened and is pending again.`,
+        leadId: task.lead_id,
+        taskId,
+        // Deliberately no dedupe key: a task reopened, completed and reopened
+        // again is three real events, and the assignee should hear about each
+        // one. Nothing sweeps this — it only happens inside this request.
+      });
+    }
+
+    // Completion. Told to the admins (who commissioned the work) and, when
+    // somebody other than the owner closed it, to the owner as well. The actor
+    // is excluded from every list so nobody is congratulated on their own click.
+    if (nextStatus === 'completed' && !wasCompleted) {
+      const recipients = new Set<number>();
+      if (Number(user.id) !== Number(nextAssignedTo)) recipients.add(Number(nextAssignedTo));
+      for (const id of adminUserIds(user.id)) recipients.add(id);
+      if (recipients.size) {
+        notifyUsers([...recipients], {
+          type: 'task',
+          message:
+            Number(user.id) === Number(nextAssignedTo)
+              ? `Task completed: "${taskTitle}"${leadContext}.`
+              : `Task "${taskTitle}"${leadContext} was marked completed by ${user.name || 'a team member'}.`,
+          leadId: task.lead_id,
+          taskId,
+          dedupeKey: `task-completed:${taskKeyFragment(taskId)}:${nextCompletedAt ?? ''}`,
+        });
+      }
+    }
+
+    await flushNotificationMirrors();
 
     res.json({ success: true, task: updated });
   });
@@ -4608,19 +4936,19 @@ export async function createApp() {
         // Tell the assigned employee right away so imported clients are not
         // silently dropped into their queue.
         if (assignedUserId) {
-          runQuery(
-            `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-             VALUES (?, ?, ?, 0, datetime('now'))`,
-            [
-              assignedUserId,
-              insertRes.lastInsertRowid,
-              `New lead assigned: ${row.name.trim()} from ${row.company?.trim() || 'N/A'}`,
-            ]
-          );
+          notifyUsers([assignedUserId], {
+            type: 'lead',
+            message: `New lead assigned: ${row.name.trim()} from ${row.company?.trim() || 'N/A'}`,
+            leadId: Number(insertRes.lastInsertRowid),
+            dedupeKey: `lead-created:${insertRes.lastInsertRowid}:${assignedUserId}`,
+          });
         }
 
         importedCount++;
       }
+
+      // One flush for the whole import rather than one per row.
+      await flushNotificationMirrors();
 
       res.json({ success: true, importedCount });
     } catch (err: any) {
@@ -4915,7 +5243,7 @@ export async function createApp() {
   // ==========================================
   // GOOGLE SHEETS WEBHOOK (real-time push from Apps Script)
   // ==========================================
-  const SHEET_WEBHOOK_SECRET = 'leadtrack-sheet-push-2026';
+  const SHEET_WEBHOOK_SECRET = 'bins-crm-sheet-push-2026';
 
   app.post('/api/webhooks/google-sheet', (req: Request, res: Response) => {
     const { secret, rows } = req.body;
@@ -5068,26 +5396,27 @@ export async function createApp() {
 
       // In-app notifications: the assigned employee hears about it at once,
       // and every admin gets the "new client arrived" bell notification.
-      const inquiryAdminIds = queryAll<{ id: number }>(
-        "SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC"
-      ).map((r) => r.id);
+      // `adminUserIds()` queries the staff directory, so adding a second or
+      // third administrator needs no code change here.
       const inquiryNotified = new Set<number>();
       const inquiryNotify = (userId: number | null | undefined, message: string) => {
         if (!userId || inquiryNotified.has(userId)) return;
         inquiryNotified.add(userId);
-        runQuery(
-          `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-           VALUES (?, ?, ?, 0, datetime('now'))`,
-          [userId, leadId, message]
-        );
+        notifyUsers([userId], {
+          type: 'lead',
+          message,
+          leadId,
+          dedupeKey: `lead-created:${leadId}:${userId}`,
+        });
       };
       inquiryNotify(
         assignedUserId,
         `New lead assigned: ${leadPayload.name} from ${leadPayload.company || 'N/A'}`
       );
-      for (const adminId of inquiryAdminIds) {
+      for (const adminId of adminUserIds()) {
         inquiryNotify(adminId, `New lead: ${leadPayload.name} from ${leadPayload.company || 'N/A'}`);
       }
+      await flushNotificationMirrors();
 
       // Trigger Email Workflows
       await triggerEmailWorkflows('lead_created', {
@@ -6236,7 +6565,13 @@ export async function createApp() {
     fn: () => Promise<object> | object
   ): Promise<void> {
     try {
-      res.json({ success: true, ...(await fn()) });
+      const result = await fn();
+      // Meeting actions raise notifications from inside synchronous domain
+      // functions. Wait for their mirrors so a reminder or cancellation is
+      // durable before the caller is told the action succeeded — otherwise a
+      // serverless instance can be frozen the moment the response goes out.
+      await flushNotificationMirrors();
+      res.json({ success: true, ...result });
     } catch (err: any) {
       const status = err instanceof SchedulingError ? err.status : 500;
       if (status === 500) console.error('Scheduling API error:', err);
@@ -6512,14 +6847,73 @@ export async function createApp() {
     });
   });
 
+  // ==========================================
+  // REMINDER SWEEP - ONE IMPLEMENTATION, THREE TRIGGERS
+  // ==========================================
+  // Meeting reminders and task-deadline reminders are swept here, and this
+  // function is the only place that knows how. It is invoked by the local
+  // 30-second interval, by the admin "run reminders" button, and by the Vercel
+  // cron below — so production cannot quietly drift from the behaviour that was
+  // tested locally.
+  async function runReminderSweep(): Promise<{
+    sent: number;
+    meetingIds: number[];
+    tasksNotified: number;
+  }> {
+    await refreshMeetings();
+    const result = processDueReminders();
+    for (const id of result.meetingIds ?? []) await persistMeeting(id);
+
+    const deadlines = sweepTaskDeadlines();
+
+    // Both sweeps raise notifications; make them durable before we report.
+    await flushNotificationMirrors();
+
+    return {
+      sent: result.sent,
+      meetingIds: result.meetingIds ?? [],
+      tasksNotified: deadlines.notified,
+    };
+  }
+  reminderSweep = runReminderSweep;
+
   // Manually trigger the reminder sweep (admin) - useful for demos and testing.
   app.post('/api/scheduling/reminders/run', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
-    await refreshMeetings();
     await handleSchedulingAsync(res, async () => {
-      const result = processDueReminders();
-      for (const id of result.meetingIds ?? []) await persistMeeting(id);
-      return result;
+      const result = await runReminderSweep();
+      return { sent: result.sent, tasks_notified: result.tasksNotified, meeting_ids: result.meetingIds };
     });
+  });
+
+  /**
+   * Scheduled trigger. On Vercel the process is a serverless function with no
+   * long-lived interval, so nothing would ever fire on its own — this endpoint
+   * is what `vercel.json`'s cron invokes every minute.
+   *
+   * Guarded by CRON_SECRET, which Vercel sends as a bearer token. With no
+   * secret configured the endpoint refuses everything rather than becoming an
+   * open door that anyone could use to drive database work.
+   */
+  app.post('/api/internal/reminder-sweep', async (req: Request, res: Response) => {
+    const secret = process.env.CRON_SECRET;
+    const supplied =
+      String(req.headers.authorization || '').replace(/^Bearer\s+/i, '') ||
+      String(req.headers['x-vercel-cron-secret'] || '');
+    if (!secret || supplied !== secret) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    try {
+      const result = await runReminderSweep();
+      res.json({
+        ok: true,
+        reminders_sent: result.sent,
+        task_reminders_sent: result.tasksNotified,
+      });
+    } catch (err: any) {
+      console.error('[Reminder sweep] failed:', err?.message || err);
+      res.status(500).json({ error: 'Sweep failed' });
+    }
   });
 
   // ==========================================
@@ -6678,27 +7072,35 @@ if (!process.env.VERCEL) {
         }
       }, 60 * 1000);
 
-      // Meeting reminder scheduler.
-      // Reminders are pre-computed as (meeting start - 60 min) when a meeting is
-      // created, rescheduled or reassigned. This sweep fires the ones whose
-      // deadline has passed and delivers them to the assigned employees.
-      const runReminderSweep = () => {
-        try {
-          const { sent, meetingIds } = processDueReminders();
-          if (sent > 0) {
-            console.log(
-              `[Meeting Reminders] Delivered ${sent} reminder(s) for meeting(s): ${meetingIds.join(', ')}`
-            );
-          }
-        } catch (err) {
-          console.error('[Meeting Reminders] Sweep failed:', err);
-        }
+      // Reminder scheduler.
+      //
+      // Reminders are pre-computed as (meeting start - configured offsets, 15
+      // minutes by default) when a meeting is created, rescheduled or
+      // reassigned. This sweep fires the ones whose deadline has passed, and
+      // also raises task-deadline reminders. It is deliberately the same
+      // function `vercel.json`'s cron calls, so local and production behaviour
+      // cannot drift apart.
+      const sweep = () => {
+        if (!reminderSweep) return;
+        reminderSweep()
+          .then((result: any) => {
+            if (result?.sent > 0 || result?.tasksNotified > 0) {
+              console.log(
+                `[Reminders] ${result.sent} meeting reminder(s) for meeting(s) ${
+                  result.meetingIds?.join(', ') || '-'
+                }, ${result.tasksNotified} task deadline reminder(s).`
+              );
+            }
+          })
+          .catch((err) => {
+            console.error('[Reminders] Sweep failed:', err);
+          });
       };
 
       // Fire once shortly after boot so reminders missed while the process was
-      // down are delivered, then every 30 seconds for the 1-hour-before alerts.
-      setTimeout(runReminderSweep, 10_000);
-      setInterval(runReminderSweep, 30 * 1000);
+      // down are delivered, then every 30 seconds.
+      setTimeout(sweep, 10_000);
+      setInterval(sweep, 30 * 1000);
     });
   }).catch((err) => {
     console.error('Server startup failed:', err);

@@ -621,8 +621,8 @@ function initSchemaAndSeed(db: Database) {
       status TEXT NOT NULL DEFAULT 'scheduled'
         CHECK (status IN ('scheduled', 'completed', 'cancelled')),
       cancellation_reason TEXT,
-      reminder_offset_minutes INTEGER NOT NULL DEFAULT 60,
-      reminder_offsets_minutes TEXT NOT NULL DEFAULT '[60]',
+      reminder_offset_minutes INTEGER NOT NULL DEFAULT 15,
+      reminder_offsets_minutes TEXT NOT NULL DEFAULT '[15]',
       created_by INTEGER NOT NULL,
       cancelled_by INTEGER,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -752,6 +752,27 @@ function initSchemaAndSeed(db: Database) {
       console.error('Error migrating notifications table:', e);
     }
   }
+
+  // Notifications now also fire for tasks and for deadline/assignment events,
+  // so a row needs to point at the task it is about (lead_id and meeting_id
+  // already cover everything else), and a stable key so replaying the same
+  // event — a retried request, a second sweep, a reconnect — cannot produce a
+  // second copy. SQLite cannot add a NOT NULL column later, so all additions
+  // here are nullable and guarded by the migration's own failure.
+  try {
+    db.run(`ALTER TABLE notifications ADD COLUMN task_id INTEGER;`);
+  } catch (e) {}
+  try {
+    db.run(`ALTER TABLE notifications ADD COLUMN dedupe_key TEXT;`);
+  } catch (e) {}
+  try {
+    db.run(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_notif_dedupe ON notifications(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL;`
+    );
+  } catch (e) {}
+  try {
+    db.run(`CREATE INDEX IF NOT EXISTS idx_notif_unread ON notifications(user_id, is_read, created_at DESC);`);
+  } catch (e) {}
 
   // Migrate columns safely if not present
   try {

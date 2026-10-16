@@ -10,6 +10,7 @@ import {
   supabasePersistenceEnabled,
   withSupabaseTransaction,
 } from './supabaseStaffSync.js';
+import { adminUserIds, flushNotificationMirrors, notifyUsers } from './notifications.js';
 
 const leadUuid = (id: number) => `c0000000-0000-4000-8000-${id.toString(16).padStart(12, '0')}`;
 const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -889,13 +890,16 @@ export async function sendPublicComplaintMessage(
     'SELECT user_id FROM lead_co_assignments WHERE lead_id = ?',
     [complaint.lead_id]
   )) ids.add(row.user_id);
-  for (const userId of ids) {
-    runQuery(
-      `INSERT INTO notifications (user_id, lead_id, type, message, is_read, created_at)
-       VALUES (?, ?, 'complaint', ?, 0, datetime('now'))`,
-      [userId, complaint.lead_id, `New client message on complaint for ${complaint.name}.`]
-    );
-  }
+  // Every administrator is told too: a client replying to a complaint is a
+  // live customer issue, not just the handler's private inbox. The same set is
+  // notified on the Supabase path above.
+  for (const adminId of adminUserIds()) ids.add(adminId);
+  notifyUsers([...ids], {
+    type: 'complaint',
+    message: `New client message on complaint for ${complaint.name}.`,
+    leadId: Number(complaint.lead_id),
+  });
+  await flushNotificationMirrors();
   return true;
 }
 

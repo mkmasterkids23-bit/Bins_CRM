@@ -125,7 +125,7 @@ function granularityFor(from: string, to: string): 'day' | 'week' | 'month' {
   return days <= 45 ? 'day' : days <= 180 ? 'week' : 'month';
 }
 
-export const AnalyticsRangeProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+export const AnalyticsRangeProvider = ({ children }: { children: ReactNode }) => {
   const [preset, setPresetState] = useState<RangePresetId>(() => {
     const saved = localStorage.getItem('analytics_range_preset');
     return (RANGE_PRESETS.find((p) => p.id === saved)?.id as RangePresetId) || 'last30';

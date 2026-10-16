@@ -435,8 +435,12 @@ export async function setSupabaseLeadDeleted(input: {
        WHERE id = $2`,
       [input.deletedAt, leadUuid]
     );
+    // If the lead isn't present in Supabase (it may have been created locally
+    // but never mirrored, or the Supabase row was removed), we still record
+    // the suppression and proceed with the local delete rather than failing
+    // the entire operation.
     if (!update.rowCount) {
-      throw new Error('Lead is not present in Supabase; import the CRM data before deleting it.');
+      console.warn(`[Supabase] Lead ${input.leadId} ("${input.name}") not found in Supabase clients; skipping remote delete.`);
     }
 
     if (input.deletedAt) {

@@ -1,6 +1,7 @@
 import { queryAll, queryOne, runQuery, saveDb, systemAuthorId } from './db.js';
 import { evaluateLeadAssignment, pickNextAssigneeEmployee } from './ruleEngine.js';
 import { runAutomationsForEvent } from './automationEngine.js';
+import { adminUserIds, flushNotificationMirrors, notifyUsers } from './notifications.js';
 
 export interface SheetRow {
   id?: number;
@@ -204,21 +205,21 @@ export async function syncGoogleSheetsToCRM(rowIds?: number[]): Promise<{
     const syncNotify = (userId: number | null | undefined, message: string) => {
       if (!userId || syncNotified.has(userId)) return;
       syncNotified.add(userId);
-      runQuery(
-        `INSERT INTO notifications (user_id, lead_id, message, is_read, created_at)
-         VALUES (?, ?, ?, 0, datetime('now'))`,
-        [userId, leadId, message]
-      );
+      notifyUsers([userId], {
+        type: 'lead',
+        message,
+        leadId,
+        dedupeKey: `lead-created:${leadId}:${userId}`,
+      });
     };
     syncNotify(
       assignedUserId,
       `New lead assigned: ${leadPayload.name} from ${leadPayload.company || 'N/A'}`
     );
-    for (const admin of queryAll<{ id: number }>(
-      "SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC"
-    )) {
-      syncNotify(admin.id, `New lead: ${leadPayload.name} from ${leadPayload.company || 'N/A'}`);
+    for (const admin of adminUserIds()) {
+      syncNotify(admin, `New lead: ${leadPayload.name} from ${leadPayload.company || 'N/A'}`);
     }
+    await flushNotificationMirrors();
 
     // Mark row as synced
     if (row.id) {

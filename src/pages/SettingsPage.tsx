@@ -275,7 +275,7 @@ export const SettingsPage: React.FC = () => {
                       });
                       if (res.ok) {
                         setSheetsConfig((prev: any) => ({ ...prev, show_agent_leads_menu: nextState ? 1 : 0 }));
-                        localStorage.setItem('leadtrack_show_agent_leads_menu', String(nextState));
+                        localStorage.setItem('bins_show_agent_leads_menu', String(nextState));
                         showToast(nextState ? 'Agent Leads menu activated in sidebar' : 'Agent Leads menu hidden from sidebar');
                         // Trigger custom storage event for instant UI update
                         window.dispatchEvent(new Event('storage'));

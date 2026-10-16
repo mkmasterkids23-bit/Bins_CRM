@@ -15,9 +15,13 @@ import {
   ListChecks,
   Moon,
   Sun,
+  Volume2,
+  VolumeX,
+  Monitor,
 } from 'lucide-react';
 import { useAuth, useTheme } from '../context/AuthContext';
 import { useStaffDirectory } from '../hooks/useStaffDirectory';
+import { notificationTitle, useNotificationFeedback } from '../hooks/useNotificationFeedback';
 import { Notification } from '../types';
 import { scopeMatches, subscribeDataChanged } from '../utils/liveSync';
 import { GlobalSearchModal } from './GlobalSearchModal';
@@ -32,12 +36,22 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
   const { theme, toggleTheme } = useTheme();
   const { staff } = useStaffDirectory();
   const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [bellError, setBellError] = useState<string | null>(null);
   const [showBellDropdown, setShowBellDropdown] = useState(false);
   const [showSwitchDropdown, setShowSwitchDropdown] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [switchingId, setSwitchingId] = useState<number | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const switchRef = useRef<HTMLDivElement>(null);
+
+  const {
+    soundEnabled,
+    desktopPermission,
+    desktopEnabled,
+    toggleSound,
+    enableDesktop,
+    disableDesktop,
+  } = useNotificationFeedback(notifications);
 
   const switchableUsers = useMemo(
     () =>
@@ -54,9 +68,21 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
       if (res.ok) {
         const data = await res.json();
         setNotifications(data.notifications || []);
+        setBellError(null);
+        return;
       }
+      // 503 means the server could not reach the notification store. The list
+      // it holds may well be stale, but replacing it with an empty one would
+      // tell the user their notifications had vanished — so keep what we have
+      // and say plainly that this is a failed check, not an empty inbox.
+      if (res.status === 503) {
+        setBellError('Could not refresh notifications. Showing the last known list.');
+        return;
+      }
+      setBellError(null);
     } catch (err) {
       console.error('Failed to load notifications:', err);
+      setBellError('Could not refresh notifications. Showing the last known list.');
     }
   };
 
@@ -107,6 +133,11 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
     try {
       await authFetch('/api/notifications/read-all', { method: 'PATCH' });
       setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+      // Refetch from the server so the unread count is guaranteed to match
+      // the authoritative store (especially after a server restart or
+      // pull reconciliation where local sqlite changes might be
+      // reconciled against Supabase).
+      await fetchNotifications();
     } catch (err) {
       console.error('Error marking notifications read:', err);
     }
@@ -124,8 +155,25 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
       console.error('Failed to mark notification read:', err);
     }
     setShowBellDropdown(false);
-    if (notif.lead_id) {
-      onNavigate('lead-detail', notif.lead_id);
+
+    // Take the user to the record the notification is actually about. A meeting
+    // or a task has its own home, and a task or meeting with no client attached
+    // would be a dead end if every click simply opened the lead.
+    switch (notif.type) {
+      case 'meeting':
+        onNavigate('schedule');
+        return;
+      case 'task':
+        if (notif.lead_id) onNavigate('lead-detail', notif.lead_id);
+        else onNavigate('tasks');
+        return;
+      case 'complaint':
+        if (notif.lead_id) onNavigate('lead-detail', notif.lead_id);
+        else onNavigate('complaints');
+        return;
+      default:
+        if (notif.lead_id) onNavigate('lead-detail', notif.lead_id);
+        else onNavigate('leads');
     }
   };
 
@@ -143,7 +191,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
           <div>
             <div className="flex items-center gap-1.5">
               <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
-                LeadTrack
+                Bins
               </span>
               <span className="rounded bg-indigo-50 dark:bg-indigo-500/10 px-1.5 py-0.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
                 CRM
@@ -234,12 +282,75 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
                   <button
                     onClick={handleMarkAllRead}
                     className="flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 hover:text-indigo-800"
+                    id="notifications-mark-all-read"
                   >
                     <CheckCheck className="h-3.5 w-3.5" />
                     Mark read
                   </button>
                 )}
               </div>
+
+              {/* Alert preferences. Muting persists across sessions, and the
+                  desktop permission is only ever requested from this click —
+                  a prompt shown on page load gets dismissed without being read,
+                  and cannot be asked for again once denied. */}
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800/60 px-3 py-1.5">
+                <button
+                  onClick={toggleSound}
+                  className={`flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                    soundEnabled === 'on'
+                      ? 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      : 'text-slate-400 dark:text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  title={soundEnabled === 'on' ? 'Mute notification sound' : 'Unmute notification sound'}
+                  id="notifications-sound-toggle"
+                >
+                  {soundEnabled === 'on' ? (
+                    <Volume2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5" />
+                  )}
+                  {soundEnabled === 'on' ? 'Sound on' : 'Muted'}
+                </button>
+
+                {desktopPermission !== 'unsupported' &&
+                  (desktopEnabled ? (
+                    <button
+                      onClick={disableDesktop}
+                      className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
+                      title="Turn off desktop notifications"
+                      id="notifications-desktop-toggle"
+                    >
+                      <Monitor className="h-3.5 w-3.5 text-emerald-500" />
+                      Desktop on
+                    </button>
+                  ) : (
+                    <button
+                      onClick={async () => {
+                        const granted = await enableDesktop();
+                        if (!granted) {
+                          // Say so instead of silently doing nothing — the
+                          // in-app list keeps working either way.
+                          setBellError(
+                            'Desktop alerts are blocked. Allow notifications for this site to enable them.'
+                          );
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 transition-colors hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
+                      title="Ask permission to show desktop notifications"
+                      id="notifications-desktop-enable"
+                    >
+                      <Monitor className="h-3.5 w-3.5" />
+                      Enable desktop
+                    </button>
+                  ))}
+              </div>
+
+              {bellError && (
+                <div className="border-b border-slate-100 dark:border-slate-800/60 bg-amber-50/70 dark:bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  {bellError}
+                </div>
+              )}
 
               <div className="max-h-72 divide-y divide-slate-100 dark:divide-slate-800 overflow-y-auto py-1">
                 {notifications.length === 0 ? (
@@ -263,14 +374,24 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
                           <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-indigo-600" />
                         )}
                       </div>
-                      <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
-                        {new Date(notif.created_at).toLocaleString([], {
-                          month: 'short',
-                          day: 'numeric',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </p>
+                      <div className="mt-1 flex items-center gap-2">
+                        {/* What kind of thing this is about, so a list of
+                            twenty messages is scannable rather than a wall of
+                            sentences. */}
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${typeBadgeClass(notif.type)}`}
+                        >
+                          {notificationTitle(notif)}
+                        </span>
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {new Date(notif.created_at).toLocaleString([], {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </p>
+                      </div>
                     </div>
                   ))
                 )}
@@ -405,3 +526,22 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
     </header>
   );
 };
+
+/** Colour for the small "what is this about" chip on each notification. */
+function typeBadgeClass(type: Notification['type']): string {
+  switch (type) {
+    case 'task':
+      return 'bg-blue-50 text-blue-700 dark:bg-blue-500/10 dark:text-blue-300';
+    case 'meeting':
+      return 'bg-violet-50 text-violet-700 dark:bg-violet-500/10 dark:text-violet-300';
+    case 'complaint':
+      return 'bg-rose-50 text-rose-700 dark:bg-rose-500/10 dark:text-rose-300';
+    case 'assignment':
+      return 'bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300';
+    case 'client':
+      return 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300';
+    case 'lead':
+    default:
+      return 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300';
+  }
+}

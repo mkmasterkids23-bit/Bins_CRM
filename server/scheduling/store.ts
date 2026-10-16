@@ -1,6 +1,7 @@
 import { queryAll, queryOne, runQuery } from '../db.js';
 import { MeetingAssignee, MeetingRow, MeetingStatus, MeetingView } from './types.js';
 import { computeReminderAt, formatReminderLabel, normalizeReminderOffsets } from './time.js';
+import { notifyUsers } from '../notifications.js';
 
 /**
  * Persistence helpers shared by every scheduling action: the canonical meeting
@@ -105,7 +106,15 @@ export function syncReminders(
   }
 }
 
-/** Sends one in-app notification; best effort so it cannot abort a write. */
+/**
+ * Sends one in-app notification about a meeting; best effort so it cannot
+ * abort a write.
+ *
+ * Routed through the notification module rather than inserting a row by hand:
+ * a raw INSERT stays on this instance, and on serverless this instance's
+ * database is thrown away at the end of the request. `handleSchedulingAsync`
+ * flushes the mirror before it answers.
+ */
 export function notifyUser(
   userId: number,
   leadId: number | null,
@@ -113,11 +122,12 @@ export function notifyUser(
   message: string
 ): void {
   try {
-    runQuery(
-      `INSERT INTO notifications (user_id, lead_id, meeting_id, type, message, is_read, created_at)
-       VALUES (?, ?, ?, 'meeting', ?, 0, datetime('now'))`,
-      [userId, leadId, meetingId, message]
-    );
+    notifyUsers([userId], {
+      type: 'meeting',
+      message,
+      leadId,
+      meetingId,
+    });
   } catch (e) {
     console.error('Failed to create meeting notification:', e);
   }

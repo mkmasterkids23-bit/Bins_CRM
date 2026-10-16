@@ -10,7 +10,7 @@ export type CrmDataChangedDetail = {
 };
 
 export const CRM_DATA_CHANGED_EVENT = 'crm:data-changed';
-const STORAGE_KEY = 'leadtrack_crm_data_changed';
+const STORAGE_KEY = 'bins_crm_data_changed';
 const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 export function getTabId(): string {

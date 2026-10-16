@@ -3,6 +3,8 @@ import { MeetingRow, MeetingView, SchedulingActor, SchedulingError } from './typ
 import { assertCanAccessMeeting } from './access.js';
 import { clientLabelFor, getMeetingEmployeeIds, MEETING_SELECT, toMeetingView } from './store.js';
 import { formatDayLabel, formatTimeLabel, formatUtcStampAsLocalTime, nowUtcStamp } from './time.js';
+import { notifyUsers } from '../notifications.js';
+import { meetingMapping } from '../meetingsSync.js';
 
 /**
  * ==========================================
@@ -57,7 +59,14 @@ export function send_meeting_reminder(
   return { meeting: toMeetingView(meeting), sent, skipped };
 }
 
-/** Writes one in-app reminder notification and marks the reminder delivered. */
+/**
+ * Writes one in-app reminder notification and marks the reminder delivered.
+ *
+ * Goes through the notification module so the row is mirrored to Supabase —
+ * an inserted-here-only notification would be the one thing in the system that
+ * vanished on the next cold start, which is exactly what a reminder must never
+ * do.
+ */
 function deliverReminder(
   meeting: MeetingRow,
   userId: number,
@@ -69,24 +78,35 @@ function deliverReminder(
     `${formatTimeLabel(meeting.start_time)} on ${formatDayLabel(meeting.meeting_date)} ` +
     `(reminder time ${formatUtcStampAsLocalTime(remindAt)}).`;
 
-  const result = runQuery(
-    `INSERT INTO notifications (user_id, lead_id, meeting_id, type, message, is_read, created_at)
-     VALUES (?, ?, ?, 'meeting', ?, 0, datetime('now'))`,
-    [userId, meeting.lead_id, meeting.id, message]
-  );
+  const created = notifyUsers([userId], {
+    type: 'meeting',
+    message,
+    leadId: meeting.lead_id,
+    meetingId: meeting.id,
+    // Keyed on identity that is stable on every instance: the meeting's
+    // Supabase uuid, the recipient, and the computed reminder time. Local row
+    // numbers restart at 1 on each serverless instance, so keying on those
+    // would let a second instance deliver the same reminder again.
+    dedupeKey: `meeting-reminder:${meetingMapping(meeting.id) ?? `local-${meeting.id}`}:${userId}:${remindAt}`,
+  });
 
   runQuery(
     `UPDATE meeting_reminders
      SET status = 'sent', sent_at = datetime('now'), notification_id = ?
      WHERE id = ?`,
-    [result.lastInsertRowid, reminderId]
+    [created[0] ?? null, reminderId]
   );
 }
 
 /**
  * Background sweep driven by the scheduler interval. Sends every reminder whose
  * deadline has passed and that has not been cancelled or already delivered, so
- * the "1 hour before" notification happens without anyone clicking a button.
+ * the "15 minutes before" notification happens without anyone clicking a
+ * button.
+ *
+ * Safe to run as often as you like: a delivered reminder has its status flipped
+ * to 'sent', and an unfinished one is keyed, so the second pass finds nothing
+ * to do.
  */
 export function processDueReminders(): { sent: number; meetingIds: number[] } {
   const nowStamp = nowUtcStamp();
@@ -107,7 +127,10 @@ export function processDueReminders(): { sent: number; meetingIds: number[] } {
       reminder.meeting_id,
     ]);
 
-    if (!meeting || meeting.status === 'cancelled') {
+    // Anything that is no longer going to happen stops its reminders: a
+    // cancelled meeting must never ping anyone, and a completed one has
+    // nothing left to remind about. Only 'scheduled' meetings deliver.
+    if (!meeting || meeting.status !== 'scheduled') {
       runQuery("UPDATE meeting_reminders SET status = 'cancelled' WHERE id = ?", [reminder.id]);
       continue;
     }

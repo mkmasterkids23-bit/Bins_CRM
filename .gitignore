@@ -24,3 +24,24 @@ coverage/
 .trae
 .windsurf
 crm.sqlite
+
+# Database files & backups — data, never belong in git
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+
+# Local verification harness: holds live secrets (cron secret, quick-login
+# PIN) and DB backups. Never shipped.
+scratch/
+
+# Separate product that lives in this folder — NOT part of the CRM repo.
+smartsite-platform/
+
+# Throwaway local artifacts (logs, pid file, ad-hoc text output, legacy dirs)
+lint-check.txt
+oauth-setup-out.txt
+gitdiff.txt
+server.pid
+server_log.txt
+insforge/
+.kilo/

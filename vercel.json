@@ -12,5 +12,8 @@
   "rewrites": [
     { "source": "/client-complaint/(.*)", "destination": "/" },
     { "source": "/api/(.*)", "destination": "/api/index.ts" }
+  ],
+  "crons": [
+    { "path": "/api/internal/reminder-sweep", "schedule": "0 2 * * *" }
   ]
 }

@@ -324,11 +324,11 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
         <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-white font-bold text-sm shadow-xs">
-              LT
+              BC
             </div>
             <div>
               <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white block leading-tight">
-                LeadTrack Enterprise
+                Bins CRM
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 block leading-tight">
                 Client Inquiry & Solutions Intake
@@ -744,7 +744,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                     )}
                   </button>
                   <p className="mt-2 text-center text-[11px] text-slate-400 dark:text-slate-500">
-                    Protected by LeadTrack Enterprise Rule Engine. Data encrypted in transit.
+                    Protected by Bins CRM Rule Engine. Data encrypted in transit.
                   </p>
                 </div>
               </form>
@@ -755,7 +755,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
 
       {/* Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-4 text-center text-xs text-slate-400 dark:text-slate-500">
-        LeadTrack Inbound Routing System &copy; 2026. Automated Assignment Rule Engine Active.
+        Bins CRM Inbound Routing System &copy; 2026. Automated Assignment Rule Engine Active.
       </footer>
     </div>
   );

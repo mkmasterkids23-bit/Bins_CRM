@@ -120,15 +120,21 @@ export function formatStampLabel(isoDate: string, time: string | null | undefine
   return time ? `${dayLabel} at ${formatTimeLabel(time)}` : dayLabel;
 }
 
-/** Clamps the reminder offset to a sane range, defaulting to 60 minutes. */
+/**
+ * Clamps the reminder offset to a sane range, defaulting to 15 minutes.
+ *
+ * 15 is the default because it is the offset people actually act on: enough
+ * notice to open the meeting, not so much that it is dismissed as noise. It is
+ * only a fallback — any offset a user has chosen is preserved exactly.
+ */
 export function normalizeReminderOffset(value: unknown): number {
   const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return 60;
+  if (!Number.isFinite(n) || n < 0) return 15;
   return Math.min(Math.round(n), 7 * 24 * 60);
 }
 
 export function normalizeReminderOffsets(value: unknown, fallback?: unknown): number[] {
-  const values = Array.isArray(value) ? value : [fallback ?? 60];
+  const values = Array.isArray(value) ? value : [fallback ?? 15];
   return [...new Set(values.map(normalizeReminderOffset))].sort((a, b) => b - a);
 }
 

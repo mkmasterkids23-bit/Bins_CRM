@@ -15,14 +15,14 @@ export const useTheme = () => useContext(ThemeContext);
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, setTheme] = useState<Theme>(() => {
     if (typeof window === 'undefined') return 'light';
-    return (localStorage.getItem('leadtrack_theme') as Theme) || 'light';
+    return (localStorage.getItem('bins_theme') as Theme) || 'light';
   });
 
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('dark', theme === 'dark');
     root.style.colorScheme = theme;
-    localStorage.setItem('leadtrack_theme', theme);
+    localStorage.setItem('bins_theme', theme);
   }, [theme]);
 
   const toggleTheme = useCallback(
@@ -41,6 +41,7 @@ interface AuthContextType {
   isLoading: boolean;
   loading: boolean;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  quickLogin: (email: string, pin: string) => Promise<{ success: boolean; error?: string }>;
   switchUser: (userId: number) => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
   refreshUser: () => Promise<void>;
@@ -107,6 +108,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     void refreshUser();
   }, [refreshUser]);
 
+  // Every path that ends a sign-in stores the session the same way; keeping it
+  // in one place means the PIN sign-in cannot drift from the password one.
+  const establishSession = (data: { token: string; user: User }) => {
+    setToken(data.token);
+    setUser(data.user);
+    localStorage.setItem('crm_token', data.token);
+    localStorage.setItem('crm_user', JSON.stringify(data.user));
+  };
+
   const login = async (email: string, password: string) => {
     try {
       const res = await fetch('/api/auth/login', {
@@ -120,10 +130,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: data.error || 'Invalid email or password' };
       }
 
-      setToken(data.token);
-      setUser(data.user);
-      localStorage.setItem('crm_token', data.token);
-      localStorage.setItem('crm_user', JSON.stringify(data.user));
+      establishSession(data);
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: 'Network error. Please try again.' };
+    }
+  };
+
+  // Sign in by picking an account from the live directory and entering the
+  // shared PIN. The server answers 404 when quick sign-in is not configured,
+  // which the login page treats as "show the normal form only".
+  const quickLogin = async (email: string, pin: string) => {
+    try {
+      const res = await fetch('/api/auth/quick-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, pin }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        return { success: false, error: data.error || 'Unable to sign in' };
+      }
+
+      establishSession(data);
       return { success: true };
     } catch (err) {
       return { success: false, error: 'Network error. Please try again.' };
@@ -144,10 +174,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!res.ok) {
         return { success: false, error: data.error || 'Unable to switch account' };
       }
-      setToken(data.token);
-      setUser(data.user);
-      localStorage.setItem('crm_token', data.token);
-      localStorage.setItem('crm_user', JSON.stringify(data.user));
+      establishSession(data);
       return { success: true };
     } catch (err) {
       return { success: false, error: 'Network error. Please try again.' };
@@ -165,6 +192,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isLoading,
         loading: isLoading,
         login,
+        quickLogin,
         switchUser,
         logout,
         refreshUser,

@@ -9,6 +9,23 @@ import {
 
 const JWT_SECRET = process.env.JWT_SECRET || 'crm-super-secret-production-key-2026';
 
+/**
+ * How long an instance may reuse the last Supabase staff-directory snapshot.
+ *
+ * Every authenticated request used to pull the whole staff table from
+ * Supabase before proceeding. That round-trip sat on the critical path of
+ * *every* call in the app — the dashboard, the bell, task creation — and under
+ * pool contention it turned into a 17-30s stall that the platform then killed
+ * with a 504. The directory changes when somebody is hired, fired, or made
+ * inactive, none of which happens second to second.
+ *
+ * The signature check and the local account lookup still run on every request;
+ * only this liveness confirmation is deferred, so a deactivated account loses
+ * access within STAFF_CHECK_INTERVAL_MS rather than instantly.
+ */
+const STAFF_CHECK_INTERVAL_MS = 30_000;
+let lastStaffCheckAt = 0;
+
 export interface UserPayload {
   id: number;
   email: string;
@@ -57,8 +74,10 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
   try {
     if (
       supabasePersistenceEnabled() &&
-      (decoded.role === 'admin' || decoded.role === 'employee')
+      (decoded.role === 'admin' || decoded.role === 'employee') &&
+      Date.now() - lastStaffCheckAt >= STAFF_CHECK_INTERVAL_MS
     ) {
+      lastStaffCheckAt = Date.now();
       const remoteStaff = await listSupabaseStaff();
       const currentStaff = remoteStaff.find(
         (staff) =>

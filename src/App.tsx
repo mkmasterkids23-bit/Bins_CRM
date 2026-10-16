@@ -45,7 +45,7 @@ function MainApp() {
   const [selectedLeadId, setSelectedLeadId] = useState<number | undefined>(undefined);
   const [leadEmployeeFilter, setLeadEmployeeFilter] = useState<string>('all');
   const [showAgentLeadsMenu, setShowAgentLeadsMenu] = useState<boolean>(() => {
-    return localStorage.getItem('leadtrack_show_agent_leads_menu') === 'true';
+    return localStorage.getItem('bins_show_agent_leads_menu') === 'true';
   });
   // Bumped whenever the scheduling chatbot changes data, so the calendar
   // (and anything else bound to it) knows to refresh.
@@ -70,7 +70,7 @@ function MainApp() {
             if (data?.config) {
               const isShown = Boolean(data.config.show_agent_leads_menu);
               setShowAgentLeadsMenu(isShown);
-              localStorage.setItem('leadtrack_show_agent_leads_menu', String(isShown));
+              localStorage.setItem('bins_show_agent_leads_menu', String(isShown));
             }
           })
           .catch(() => {});
@@ -80,7 +80,7 @@ function MainApp() {
 
   const toggleAgentLeadsMenu = async (show: boolean) => {
     setShowAgentLeadsMenu(show);
-    localStorage.setItem('leadtrack_show_agent_leads_menu', String(show));
+    localStorage.setItem('bins_show_agent_leads_menu', String(show));
     const token = localStorage.getItem('crm_token') || localStorage.getItem('token');
     if (token) {
       try {
@@ -134,7 +134,7 @@ function MainApp() {
       <div className="flex min-h-screen items-center justify-center bg-slate-50 dark:bg-slate-800/50">
         <div className="flex flex-col items-center gap-3">
           <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
-          <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">Loading LeadTrack CRM...</p>
+          <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">Loading Bins CRM...</p>
         </div>
       </div>
     );
@@ -170,7 +170,7 @@ function MainApp() {
             ) : (
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-indigo-300" />
-                <span className="text-sm font-semibold">LeadTrack CRM</span>
+                <span className="text-sm font-semibold">Bins CRM</span>
               </div>
             )}
           </div>

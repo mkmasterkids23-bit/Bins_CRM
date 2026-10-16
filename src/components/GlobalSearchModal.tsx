@@ -251,7 +251,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({ isOpen, on
             <kbd className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-200 shadow-2xs">ESC</kbd>
             <span>to close</span>
           </div>
-          <span>LeadTrack Universal Search</span>
+          <span>Bins Universal Search</span>
         </div>
       </div>
     </div>

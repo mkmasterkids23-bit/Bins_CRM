@@ -57,7 +57,7 @@ export function useStaffDirectory(options: { adminsOnly?: boolean } = {}) {
       if (scopeMatches(detail?.scope || 'all', ['staff', 'all'])) fetchStaff();
     };
     const onStorage = (e: StorageEvent) => {
-      if (e.key !== 'leadtrack_crm_data_changed' || !e.newValue) return;
+      if (e.key !== 'bins_crm_data_changed' || !e.newValue) return;
       try {
         const parsed = JSON.parse(e.newValue) as CrmDataChangedDetail;
         if (scopeMatches(parsed?.scope || 'all', ['staff', 'all'])) fetchStaff();

@@ -108,7 +108,7 @@ async function authIdsForEmails(emails: string[]): Promise<Map<string, string>> 
   return map;
 }
 
-function meetingMapping(localId: number): string | null {
+export function meetingMapping(localId: number): string | null {
   return (
     queryOne<{ remote_id: string }>(
       `SELECT remote_id FROM supabase_sync_ids WHERE entity = 'meeting' AND local_id = ?`,
@@ -116,7 +116,7 @@ function meetingMapping(localId: number): string | null {
     )?.remote_id ?? null
   );
 }
-function mappedLocalMeetingId(remoteId: string): number | null {
+export function mappedLocalMeetingId(remoteId: string): number | null {
   const row = queryOne<{ local_id: number }>(
     `SELECT local_id FROM supabase_sync_ids WHERE entity = 'meeting' AND remote_id = ?`,
     [remoteId]
