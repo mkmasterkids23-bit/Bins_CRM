@@ -6931,6 +6931,32 @@ export async function createApp() {
     'my_tasks_completed',
     'employee_tasks',
     'task_action',
+    // Expanded CRM assistant: writes are confirmations of a real change and
+    // reads are exact figures, so both are returned verbatim.
+    'task_create',
+    'task_update',
+    'task_delete',
+    'lead_update',
+    'lead_note',
+    'lead_assign',
+    'complaint_resolve',
+    'complaint_reply',
+    'complaints_active',
+    'complaints_totals',
+    'complaint_history',
+    'rule_create',
+    'rule_toggle',
+    'rule_delete',
+    'rules_list',
+    'automation_toggle',
+    'automations_list',
+    'employees_list',
+    'employee_workload',
+    'crm_top_deals',
+    'crm_closing_soon',
+    'crm_proposals',
+    'crm_forecast',
+    'crm_conversion',
   ]);
 
   // The chatbot identifies the caller from the JWT and may only act through the
@@ -6959,8 +6985,10 @@ export async function createApp() {
       }
 
       // Gemini only rewrites the wording; the facts always come from the service.
+      // A mutation is a confirmation of what really changed, so it is never
+      // reworded (a hallucinated "done" would be indistinguishable from a real one).
       const reply =
-        req.body?.polish === false || POLISH_FREE_INTENTS.has(result.intent)
+        req.body?.polish === false || result.mutated || POLISH_FREE_INTENTS.has(result.intent)
           ? result.reply
           : await polishReply(result.reply, message);
 

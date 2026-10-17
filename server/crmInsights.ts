@@ -1,6 +1,7 @@
 import { queryAll, queryOne } from './db.js';
 import { SchedulingActor, SchedulingError } from './scheduling/types.js';
 import { canAccessLead, isAdmin, requireActor } from './scheduling/access.js';
+import { listTasksForActor } from './taskAccess.js';
 
 /**
  * ==========================================
@@ -320,4 +321,233 @@ export function get_client_profile(
   );
 
   return { client, meetings, tasks };
+}
+
+// ===========================================================================
+// ADDITIONAL READS (employees, deals, proposals, automations, analytics)
+// ===========================================================================
+// Added so the CRM chatbot can answer questions about the whole CRM, not just
+// meetings and headline numbers. Same rule as everything above: every function
+// takes the actor and scopes the rows to what that actor may see.
+
+/** The live staff directory (admins + employees). Visible to any signed-in user. */
+export function list_staff(actor: SchedulingActor): Array<{
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+}> {
+  requireActor(actor);
+  return queryAll(
+    `SELECT id, name, email, role FROM users
+     WHERE role IN ('admin','employee') ORDER BY role ASC, name ASC`
+  );
+}
+
+/**
+ * A single employee's workload: the clients they own plus their open tasks.
+ * Admins may ask about anyone; an employee only about themselves.
+ */
+export function get_employee_workload(
+  actor: SchedulingActor,
+  targetId: number
+): {
+  employee: { id: number; name: string; email: string; role: string };
+  clients: any[];
+  tasks: any[];
+  counts: { pending: number; inProgress: number; completed: number; overdue: number };
+} {
+  requireActor(actor);
+  if (!isAdmin(actor) && Number(targetId) !== Number(actor.id)) {
+    throw new SchedulingError('You can only view your own workload.', 403);
+  }
+
+  const employee = queryOne<{ id: number; name: string; email: string; role: string }>(
+    `SELECT id, name, email, role FROM users WHERE id = ? AND role IN ('admin','employee')`,
+    [targetId]
+  );
+  if (!employee) throw new SchedulingError('That employee was not found.', 404);
+
+  const clients = queryAll(
+    `SELECT l.id, l.name, l.company, l.status, l.priority, l.region, l.estimated_value
+     FROM leads l
+     WHERE l.assigned_to = ? AND l.deleted_at IS NULL
+     ORDER BY l.estimated_value DESC
+     LIMIT 25`,
+    [targetId]
+  );
+
+  const { tasks, counts } = listTasksForActor(actor, { assigned_to: targetId, open_only: true });
+  return { employee, clients, tasks, counts };
+}
+
+/** Open deals by value - "what are my biggest deals?". */
+export function list_top_deals(
+  actor: SchedulingActor,
+  limit = 10
+): Array<{
+  id: number;
+  name: string;
+  company: string | null;
+  status: string;
+  estimated_value: number;
+  probability: number;
+  expected_close_date: string | null;
+  assigned_to_name: string | null;
+}> {
+  requireActor(actor);
+  const scope = leadScope(actor);
+  return queryAll(
+    `SELECT l.id, l.name, l.company, l.status, l.estimated_value, l.probability,
+            l.expected_close_date, u.name AS assigned_to_name
+     FROM leads l
+     LEFT JOIN users u ON u.id = l.assigned_to
+     WHERE l.deleted_at IS NULL
+       AND l.status NOT IN ('Closed Won','Closed Lost') ${scope.clause}
+     ORDER BY l.estimated_value DESC
+     LIMIT ?`,
+    [...scope.params, Math.min(Math.max(limit, 1), 50)]
+  );
+}
+
+/** Open deals whose expected close date falls in the next N days. */
+export function list_deals_closing_soon(
+  actor: SchedulingActor,
+  days = 30
+): Array<{
+  id: number;
+  name: string;
+  company: string | null;
+  status: string;
+  estimated_value: number;
+  probability: number;
+  expected_close_date: string;
+  assigned_to_name: string | null;
+}> {
+  requireActor(actor);
+  const scope = leadScope(actor);
+  return queryAll(
+    `SELECT l.id, l.name, l.company, l.status, l.estimated_value, l.probability,
+            l.expected_close_date, u.name AS assigned_to_name
+     FROM leads l
+     LEFT JOIN users u ON u.id = l.assigned_to
+     WHERE l.deleted_at IS NULL
+       AND l.status NOT IN ('Closed Won','Closed Lost')
+       AND l.expected_close_date IS NOT NULL
+       AND l.expected_close_date >= date('now','localtime')
+       AND l.expected_close_date <= date('now','localtime','+' || ? || ' days') ${scope.clause}
+     ORDER BY l.expected_close_date ASC
+     LIMIT 25`,
+    [Math.max(1, days), ...scope.params]
+  );
+}
+
+/** Pipeline grouped by stage with the probability-weighted forecast. */
+export function get_pipeline_forecast(actor: SchedulingActor): Array<{
+  status: string;
+  deal_count: number;
+  total_value: number;
+  weighted_value: number;
+}> {
+  requireActor(actor);
+  const scope = leadScope(actor);
+  return queryAll(
+    `SELECT l.status AS status,
+            COUNT(*) AS deal_count,
+            COALESCE(SUM(l.estimated_value), 0) AS total_value,
+            COALESCE(SUM(l.estimated_value * COALESCE(l.probability, 0) / 100.0), 0) AS weighted_value
+     FROM leads l
+     WHERE l.deleted_at IS NULL
+       AND l.status NOT IN ('Closed Won','Closed Lost') ${scope.clause}
+     GROUP BY l.status
+     ORDER BY total_value DESC`,
+    scope.params
+  );
+}
+
+/** Win/loss conversion for the whole book (admin) or the caller's book. */
+export function get_conversion_stats(actor: SchedulingActor): {
+  won_count: number;
+  lost_count: number;
+  open_count: number;
+  won_value: number;
+  lost_value: number;
+  win_rate: number;
+} {
+  requireActor(actor);
+  const scope = leadScope(actor);
+  const row = queryOne<any>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN l.status = 'Closed Won' THEN 1 ELSE 0 END), 0) AS won_count,
+       COALESCE(SUM(CASE WHEN l.status = 'Closed Lost' THEN 1 ELSE 0 END), 0) AS lost_count,
+       COALESCE(SUM(CASE WHEN l.status NOT IN ('Closed Won','Closed Lost') THEN 1 ELSE 0 END), 0) AS open_count,
+       COALESCE(SUM(CASE WHEN l.status = 'Closed Won' THEN l.estimated_value ELSE 0 END), 0) AS won_value,
+       COALESCE(SUM(CASE WHEN l.status = 'Closed Lost' THEN l.estimated_value ELSE 0 END), 0) AS lost_value
+     FROM leads l
+     WHERE l.deleted_at IS NULL ${scope.clause}`,
+    scope.params
+  );
+  const won = num(row?.won_count);
+  const lost = num(row?.lost_count);
+  const decided = won + lost;
+  return {
+    won_count: won,
+    lost_count: lost,
+    open_count: num(row?.open_count),
+    won_value: num(row?.won_value),
+    lost_value: num(row?.lost_value),
+    win_rate: decided > 0 ? Math.round((won / decided) * 100) : 0,
+  };
+}
+
+/** Proposals in scope, newest first - "show me the proposals". */
+export function list_proposals(
+  actor: SchedulingActor,
+  options: { status?: string; limit?: number } = {}
+): Array<{
+  id: number;
+  title: string | null;
+  status: string;
+  total_amount: number | null;
+  lead_name: string | null;
+  company_name: string | null;
+  created_by_name: string | null;
+  created_at: string;
+}> {
+  requireActor(actor);
+  const where: string[] = ['1 = 1'];
+  const params: any[] = [];
+  if (options.status && options.status.toLowerCase() !== 'all') {
+    where.push('p.status = ?');
+    params.push(options.status);
+  }
+  // Employees only see proposals for leads they own or co-own; global,
+  // lead-less proposals stay visible to everyone (same rule as GET /api/proposals).
+  if (!isAdmin(actor)) {
+    where.push(
+      'p.lead_id IS NULL OR EXISTS (SELECT 1 FROM leads l WHERE l.id = p.lead_id AND ' +
+        '(l.assigned_to = ? OR EXISTS (SELECT 1 FROM lead_co_assignments c WHERE c.lead_id = l.id AND c.user_id = ?)))'
+    );
+    params.push(actor.id, actor.id);
+  }
+  params.push(Math.min(options.limit ?? 15, 100));
+  return queryAll(
+    `SELECT p.id, p.title, p.status, p.total_amount,
+            l.name AS lead_name, c.name AS company_name, u.name AS created_by_name, p.created_at
+     FROM proposals p
+     LEFT JOIN leads l ON p.lead_id = l.id
+     LEFT JOIN companies c ON p.company_id = c.id
+     LEFT JOIN users u ON p.created_by = u.id
+     WHERE ${where.join(' AND ')}
+     ORDER BY p.created_at DESC
+     LIMIT ?`,
+    params
+  );
+}
+
+/** The automation workflows and whether each is currently switched on (admin). */
+export function list_automation_rules(actor: SchedulingActor): any[] {
+  requireActor(actor);
+  if (!isAdmin(actor)) throw new SchedulingError('Only an admin can view automations.', 403);
+  return queryAll('SELECT * FROM automation_rules ORDER BY id ASC');
 }

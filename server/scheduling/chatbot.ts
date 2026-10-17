@@ -25,12 +25,40 @@ import {
   find_client,
   formatMoney,
   get_client_profile,
+  get_conversion_stats,
   get_crm_overview,
   get_employee_performance,
+  get_employee_workload,
+  get_pipeline_forecast,
   get_region_breakdown,
   get_status_breakdown,
+  list_automation_rules,
   list_clients,
+  list_deals_closing_soon,
+  list_proposals,
+  list_staff,
+  list_top_deals,
 } from '../crmInsights.js';
+import {
+  add_lead_note,
+  assign_lead,
+  create_assignment_rule,
+  create_task,
+  delete_assignment_rule,
+  delete_task,
+  list_assignment_rules,
+  set_assignment_rule_active,
+  set_automation_rule_active,
+  update_lead,
+  update_task,
+} from '../crmActions.js';
+import {
+  getComplaintHistory,
+  listComplaints,
+  resolveComplaint,
+  sendStaffMessage,
+} from '../complaints.js';
+import type { UserPayload } from '../auth.js';
 import { listTasksForActor, TaskListFilters, TaskRow } from '../taskAccess.js';
 
 /**
@@ -61,6 +89,12 @@ function getAIClient(): GoogleGenAI | null {
   return aiClient;
 }
 
+/**
+ * Which surface a chatbot write touched, so the UI can refresh exactly the
+ * right list. Mirrors `CrmDataChangedDetail['scope']` in src/utils/liveSync.ts.
+ */
+export type CrmChangeScope = 'meetings' | 'tasks' | 'leads' | 'staff' | 'all';
+
 export interface ChatbotReply {
   reply: string;
   intent: string;
@@ -70,6 +104,8 @@ export interface ChatbotReply {
   mutated: boolean;
   /** Structured payload the UI can render as cards. */
   meetings?: MeetingView[];
+  /** Set on a mutation: what to refresh so every view shows the new data. */
+  changed?: CrmChangeScope;
 }
 
 export type SchedulingIntent =
@@ -102,6 +138,32 @@ export type SchedulingIntent =
   | 'my_tasks_completed'
   | 'employee_tasks'
   | 'task_action'
+  // ---- Expanded CRM assistant: writes ----
+  | 'task_create'
+  | 'task_update'
+  | 'task_delete'
+  | 'lead_update'
+  | 'lead_note'
+  | 'lead_assign'
+  | 'complaint_resolve'
+  | 'complaint_reply'
+  | 'rule_create'
+  | 'rule_toggle'
+  | 'rule_delete'
+  | 'automation_toggle'
+  // ---- Expanded CRM assistant: reads ----
+  | 'complaints_active'
+  | 'complaints_totals'
+  | 'complaint_history'
+  | 'employees_list'
+  | 'employee_workload'
+  | 'rules_list'
+  | 'automations_list'
+  | 'crm_top_deals'
+  | 'crm_closing_soon'
+  | 'crm_proposals'
+  | 'crm_forecast'
+  | 'crm_conversion'
   | 'unknown';
 
 /**
@@ -127,11 +189,79 @@ export function detectIntent(message: string): SchedulingIntent {
 
   if (/\b(help|what can you do|how do i use)\b/.test(q)) return 'help';
 
-  // "Complete task 4" / "delete the task" — a command aimed at a task. Task
-  // changes are made from the Tasks page, so point the user there instead of
-  // guessing (or letting the meeting-write matchers below swallow it).
+  // ==========================================================================
+  // EXPANDED CRM ASSISTANT - WRITES FIRST.
+  //
+  // The chatbot now changes records, not just reads them. Writes are matched
+  // before every read (and before the meeting-write matchers below) so an
+  // instruction like "assign the lead to Sarah" or "complete task 4" never
+  // falls through to a read-only answer.
+  //
+  // A write is only recognised when the message genuinely reads as an
+  // instruction (`startsCommand`), which keeps questions such as "how many
+  // tasks did I complete" on their read path.
+  // ==========================================================================
+  const startsCommand =
+    /^(?:please\s+|hey\s+|hi\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|i\s+want\s+to\s+|i\s+need\s+to\s+|i'?d\s+like\s+to\s+|let'?s\s+)?(?:mark|complete|finish|close|reopen|re-open|delete|remove|cancel|create|add|make|log|assign|reassign|change|update|set|move|reschedule|postpone|rename|edit|start|prioritize|prioritise|bump|give|hand|disable|enable|turn|switch|activate|deactivate|reply|respond|resolve|send|post|write)\b/.test(
+      q
+    );
+  const taskNoun = /\b(tasks?|todos?|to-dos?|action items?)\b/.test(q);
+  // Deliberately narrow: "call" and "demo" appear inside task titles and client
+  // names ("Call Restaurant ABC"), so only an explicit meeting word blocks a
+  // write aimed at a task or a client.
+  const meetingNoun = /\b(meetings?|appointments?|calendar)\b/.test(q);
+  const leadNoun = /\b(clients?|customers?|leads?|deals?|opportunit(?:y|ies)|accounts?)\b/.test(q);
+  const noteCue = /\b(notes?|comments?)\b/.test(q);
+  const statusCue =
+    /\b(status|stage|priority|value|worth|amount|probability|region|close date|closing date|expected close|pipeline)\b/.test(
+      q
+    );
+
+  // --- Complaint writes ---
+  if (/\bcomplaints?\b/.test(q) && startsCommand) {
+    if (/\b(reply|respond|write back|message|saying|say|note|comment)\b/.test(q))
+      return 'complaint_reply';
+    if (/\b(reopen|resolve|close|re-open)\b/.test(q)) return 'complaint_resolve';
+  }
+
+  // --- Routing rules (assignment_rules, admin) ---
+  if (/\b(routing|assignment)\b/.test(q) && /\brules?\b/.test(q) && startsCommand) {
+    if (/\b(delete|remove)\b/.test(q)) return 'rule_delete';
+    if (/\b(enable|disable|turn on|turn off|activate|deactivate|switch (on|off)|pause|resume)\b/.test(q))
+      return 'rule_toggle';
+    if (/\b(add|create|new|set up|make)\b/.test(q)) return 'rule_create';
+  }
+
+  // --- Automations (toggle only) ---
+  if (/\bautomations?\b/.test(q)) {
+    if (
+      startsCommand &&
+      /\b(enable|disable|turn on|turn off|activate|deactivate|switch (on|off)|pause|resume)\b/.test(q)
+    )
+      return 'automation_toggle';
+    if (!startsCommand) return 'automations_list';
+  }
+
+  // --- Task writes ---
+  if (taskNoun && startsCommand && !meetingNoun) {
+    if (/\b(delete|remove|cancel)\b/.test(q)) return 'task_delete';
+    if (/\b(create|add|new|make|log)\b/.test(q)) return 'task_create';
+    return 'task_update';
+  }
+
+  // --- Lead / client writes ---
+  if ((leadNoun || noteCue) && startsCommand && !meetingNoun) {
+    if (noteCue) return 'lead_note';
+    if (/\b(assign|reassign|hand over|give)\b/.test(q)) return 'lead_assign';
+    if (statusCue || /\b(mark|move|set|change|update)\b/.test(q)) return 'lead_update';
+  }
+
+  // A task command with a verb the write parsers do not recognise: point the
+  // user at the supported phrasing instead of silently doing nothing.
   if (
-    /^(?:can\s+you\s+|please\s+|could\s+you\s+)?(?:mark|complete|finish|delete|remove|cancel|create|add|update|assign|reassign|reschedule|postpone|change|start|reopen)\s+(?:a\s+|an\s+|the\s+|this\s+|that\s+|my\s+|new\s+)*(?:task|todo|to-do|action item)/.test(q)
+    /^(?:can\s+you\s+|please\s+|could\s+you\s+)?(?:mark|complete|finish|delete|remove|cancel|create|add|update|assign|reassign|reschedule|postpone|change|start|reopen)\s+(?:a\s+|an\s+|the\s+|this\s+|that\s+|my\s+|new\s+)*(?:task|todo|to-do|action item)/.test(
+      q
+    )
   ) {
     return 'task_action';
   }
@@ -196,6 +326,30 @@ export function detectIntent(message: string): SchedulingIntent {
 
   // A request to actually LIST clients goes to the CRM path; the scheduling
   // fallback only answers "which clients am I handling" (meeting history).
+  //
+  // Two reads are intercepted here, BEFORE the broad "list/show ... clients"
+  // matcher below, because a specific phrasing would otherwise be swallowed by
+  // it: "tell me about client X" is a profile, not the client list, and
+  // "which clients is Sarah handling" is a colleague's workload.
+  if (
+    /\b(?:tell me about|details? (?:of|for|on)|info (?:on|about)|profile (?:of|for)|what do you know about)\b/.test(
+      q
+    ) &&
+    /\b(clients?|leads?|customers?|deals?|accounts?|compan(?:y|ies))\b/.test(q) &&
+    !/\b(my|our|all|every)\b/.test(q)
+  )
+    return 'crm_client_profile';
+
+  if (
+    /\bwhat (?:is|are) \S+ (?:working on|handling|busy with|assigned to|responsible for)\b/.test(q) ||
+    /\b(?:which|what) (?:clients|customers|deals|leads|tasks) (?:is|are|does) \S+ (?:handl\w*|work\w*|manag\w*|own|assigned)\b/.test(
+      q
+    ) ||
+    /(?:'s|’s)\s+(?:workload|clients?|customers?|pipeline|deals?|accounts?)\b/.test(q) ||
+    /\bwhat is on \S+(?:'s|’s) plate\b/.test(q)
+  )
+    return 'employee_workload';
+
   if (/\b(list|show|which|who are|tell me)\b/.test(q) && /\b(my )?(clients?|leads?)\b/.test(q))
     return 'crm_list_clients';
   if (
@@ -217,6 +371,65 @@ export function detectIntent(message: string): SchedulingIntent {
     return 'crm_profit';
   if (/\b(team|employees?|staff|reps?) (performance|performer|productivity|leaderboard)\b/.test(q))
     return 'crm_team';
+
+  // ---- Expanded reads: employees, complaints, rules, deals, analytics ------
+  // Placed after the team-performance check (so "team performance" keeps its
+  // leaderboard) and before the generic list/status matchers below (so "my
+  // biggest deals" is a deal ranking, not a status count).
+  if (/\bcomplaints?\b/.test(q)) {
+    if (/\b(how many|count|number of|total|summary|overview|any)\b/.test(q))
+      return 'complaints_totals';
+    if (
+      /\b(history|timeline|thread|messages|conversation|details|about|for|of)\b/.test(q)
+    )
+      return 'complaint_history';
+    return 'complaints_active';
+  }
+
+  if (
+    /\b(list|show)\b[^?!.]*\b(employees|staff|team|colleagues|directory)\b/.test(q) ||
+    /\b(show|list)\s+(me\s+)?(the\s+)?(team|staff|employees)\b/.test(q) ||
+    /\bwho('s| is) (on the |in the )?(team|staff)\b/.test(q) ||
+    /\bwho works (here|with us|for us)\b/.test(q)
+  )
+    return 'employees_list';
+
+  if (
+    /(?:'s|’s)\s+(workload|clients?|customers?|pipeline|deals?|accounts?)\b/.test(q) ||
+    /\bworkload\b/.test(q) ||
+    /\bwhat (?:is|are) \S+ (?:working on|handling|busy with|assigned to|responsible for)\b/.test(q) ||
+    /\b(?:which|what) (?:clients|customers|deals|leads) (?:is|are|does) \S+ (?:handl\w*|work\w*|manag\w*|own|assigned)\b/.test(
+      q
+    ) ||
+    /\bwhat is on \S+(?:'s|’s) plate\b/.test(q)
+  )
+    return 'employee_workload';
+
+  if (/\b(routing|assignment)\b/.test(q) && /\brules?\b/.test(q)) return 'rules_list';
+
+  if (
+    /\b(biggest|largest|top|best|highest[- ]value)\b/.test(q) &&
+    /\b(deals?|clients?|customers?|opportunit(?:y|ies)|accounts?)\b/.test(q)
+  )
+    return 'crm_top_deals';
+
+  if (
+    /\b(closing soon|close soon|closes soon|closing this|expected close|closing date)\b/.test(q) ||
+    (/\b(closing|closes|close)\b/.test(q) &&
+      /\b(soon|this (month|week|quarter)|next (month|week)|30 days|upcoming)\b/.test(q))
+  )
+    return 'crm_closing_soon';
+
+  if (/\b(proposals?|quotations?)\b/.test(q)) return 'crm_proposals';
+
+  if (/\bforecast\b/.test(q) || /\bpipeline\b/.test(q)) return 'crm_forecast';
+
+  if (
+    /\b(conversion|win rate|won vs\.? lost|won and lost|close rate|success rate)\b/.test(q) ||
+    /\bhow many\b[^?!.]*\b(won|lost)\b/.test(q)
+  )
+    return 'crm_conversion';
+
   if (/\b(how many|number of|count of) (clients?|leads?|deals?)\b/.test(q))
     return 'crm_status_breakdown';
   if (/\b(clients?|leads?|deals?) (by status|per status|status breakdown|grouped by status)\b/.test(q))
@@ -544,15 +757,17 @@ function handleEmployeeTasks(actor: SchedulingActor, message: string): ChatbotRe
   };
 }
 
-/** Task changes are deliberately done from the Tasks page — say so plainly. */
+/** Fallback when a task command is not specific enough to act on. */
 function handleTaskAction(): ChatbotReply {
   return {
     reply:
-      'I keep tasks read-only. Create, complete, reschedule and delete them from the ' +
-      'Tasks page so the change lands on the task board itself.\n\n' +
-      'I can answer questions about them instead - try "What tasks are due today?", ' +
-      '"What is overdue?", "What did I complete?", "What are my high priority tasks?" ' +
-      'or (for admins) "What tasks does Sarah have?".',
+      'I can change tasks directly - I just need a bit more detail. For example:\n' +
+      '- Add a task "Call Restaurant ABC" tomorrow\n' +
+      '- Complete task 4\n' +
+      '- Reopen task 4\n' +
+      '- Move task 4 to next Monday\n' +
+      '- Delete task 4\n\n' +
+      'You can also ask "What tasks are due today?" or "What is overdue?".',
     intent: 'task_action',
     meetingIds: [],
     mutated: false,
@@ -1206,6 +1421,922 @@ function handleCrmTeam(actor: SchedulingActor): ChatbotReply {
 
   return ok(`Team performance:\n\n${lines.join('\n')}`, 'crm_team');
 }
+// ==========================================
+// EXPANDED CRM ASSISTANT - ARGUMENTS & HANDLERS
+// ==========================================
+// Writes go through server/crmActions.ts and reads through server/crmInsights.ts
+// + server/complaints.ts. As everywhere in this module, the handlers only parse
+// arguments and render the reply; the services enforce every permission check.
+
+const LEAD_STATUSES = ['New', 'Contacted', 'Demo Scheduled', 'Negotiation', 'Closed Won', 'Closed Lost'];
+const REGION_VALUES = ['West', 'East', 'North', 'South'];
+
+/**
+ * The chatbot only ever runs for an authenticated staff user, so the full
+ * payload (email included - the complaint service matches on it) is present.
+ */
+function asUserPayload(actor: SchedulingActor): UserPayload {
+  return { id: actor.id, role: actor.role, name: actor.name ?? '', email: actor.email ?? '' };
+}
+
+/** "Closed Won" / "negotiation" / "demo scheduled" -> the stored status value. */
+function extractLeadStatus(message: string): string | null {
+  const q = message.toLowerCase();
+  if (!/\b(status|stage|as|mark|move|won|lost|negotiat|contacted|demo|pipeline|to)\b/.test(q)) {
+    return null;
+  }
+  if (/\bwon\b/.test(q) && !/\blost\b/.test(q)) return 'Closed Won';
+  if (/\blost\b/.test(q)) return 'Closed Lost';
+  if (/\bnegotiat/.test(q)) return 'Negotiation';
+  if (/\bdemo\b/.test(q) && /\bschedul/.test(q)) return 'Demo Scheduled';
+  if (/\bcontacted\b/.test(q)) return 'Contacted';
+  if (/\bnew\b/.test(q)) return 'New';
+  return null;
+}
+
+/** "high", "medium (priority)" or "low" -> the stored priority value. */
+function extractPriority(message: string): 'High' | 'Medium' | 'Low' | null {
+  const m = message.toLowerCase().match(/\b(high|medium|low)\b/);
+  if (!m) return null;
+  return (m[1][0].toUpperCase() + m[1].slice(1)) as 'High' | 'Medium' | 'Low';
+}
+
+/** "value to 50000", "$50k" -> a number (only when a spend cue is present). */
+function extractMoney(message: string): number | null {
+  const m = message.match(/\$\s*(\d{1,3}(?:,\d{3})+|\d+)\s*(k)?\b/i);
+  if (m) return Number(m[1].replace(/,/g, '')) * (m[2] ? 1000 : 1);
+  const value = message.match(/\b(?:value|worth|amount)\b\s*(?:to|of|is|at|:|=)?\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*(k)?\b/i);
+  if (value) return Number(value[1].replace(/,/g, '')) * (value[2] ? 1000 : 1);
+  return null;
+}
+
+/** "75%" or "probability to 60" -> 0..100. */
+function extractPercent(message: string): number | null {
+  const m = message.match(/\b(\d{1,3})\s*(?:%|percent)\b/i);
+  if (m) return Math.min(100, Number(m[1]));
+  const p = message.match(/\bprobability\b\s*(?:to|of|is|at|:|=)?\s*(\d{1,3})\b/i);
+  return p ? Math.min(100, Number(p[1])) : null;
+}
+
+/** A region named in the message ("region to West", "east"). */
+function extractRegion(message: string): string | null {
+  const q = message.toLowerCase();
+  const hit = REGION_VALUES.find((r) => new RegExp(`\\b${r.toLowerCase()}\\b`).test(q));
+  return hit ?? null;
+}
+
+/** "note: called the client", 'saying "they will decide Friday"' -> the body. */
+function extractBody(message: string): string | null {
+  const quoted = message.match(/["“”]([^"“”]{2,1000})["“”]/);
+  if (quoted) return quoted[1].trim();
+  const m = message.match(/\b(?:saying|that says|note|comment|message|reply)\b\s*[:\-]?\s*(.{2,1000})$/i);
+  if (m) return m[1].trim();
+  return null;
+}
+
+/** A free-text task title from "add a task to call ABC tomorrow". */
+function extractTaskTitle(message: string): string | null {
+  const quoted = message.match(/["“”]([^"“”]{2,160})["“”]/);
+  if (quoted) return quoted[1].trim();
+  const after = message.match(/\b(?:tasks?|todos?|to-dos?|action items?)\b\s*(?:to|:|-)?\s*(.+)$/i);
+  if (after) {
+    let title = after[1].trim();
+    title = title
+      .replace(/\b(?:due\s+(?:on\s+)?\S+|by\s+\S+|tomorrow|today|next week|next month|on\s+\d{4}-\d{2}-\d{2})\b.*$/i, '')
+      .trim();
+    title = title.replace(/[.,;]+$/, '').trim();
+    if (title.length >= 2) return title;
+  }
+  return null;
+}
+
+/**
+ * Finds the client the message is about: an explicit "client 12" reference, a
+ * quoted name, or the longest word that resolves through `find_client` (the
+ * same scoped lookup the profile handler uses).
+ */
+function findLeadId(actor: SchedulingActor, message: string): number | null {
+  const explicit = message.match(
+    /\b(?:clients?|leads?|deals?|opportunit(?:y|ies)|accounts?)\s*#?\s*(\d+)\b/i
+  );
+  if (explicit) return Number(explicit[1]);
+
+  const stop = new Set([
+    'the', 'and', 'for', 'about', 'with', 'from', 'that', 'this', 'what', 'who', 'please', 'client',
+    'clients', 'lead', 'leads', 'deal', 'deals', 'opportunity', 'opportunities', 'account', 'accounts',
+    'customer', 'customers', 'status', 'stage', 'priority', 'value', 'worth', 'amount', 'region',
+    'probability', 'percent', 'close', 'closing', 'expected', 'date', 'pipeline', 'note', 'comment',
+    'add', 'set', 'change', 'update', 'mark', 'move', 'assign', 'reassign', 'give', 'hand', 'over',
+    'the', 'new', 'closed', 'won', 'lost', 'contacted', 'demo', 'scheduled', 'negotiation', 'high',
+    'medium', 'low', 'as', 'to', 'of', 'is', 'are', 'my', 'our', 'their', 'its', 'one',
+  ]);
+
+  const quoted = message.match(/["“”]([^"“”]{2,80})["“”]/);
+  const terms = (quoted ? [quoted[1]] : message.replace(/[?.!,]/g, ' ').split(/\s+/))
+    .filter((t) => t.length >= 3 && !stop.has(t.toLowerCase()))
+    .sort((a, b) => b.length - a.length);
+
+  for (const term of terms) {
+    const client = find_client(actor, term);
+    if (client) return client.id;
+  }
+  return null;
+}
+
+/** The task a write refers to ("task 4"), or a helpful refusal. */
+function resolveTaskTarget(
+  actor: SchedulingActor,
+  message: string
+): { id: number } | { error: string } {
+  const explicit = message.match(/\btasks?\s*#?\s*(\d+)\b/i);
+  if (explicit) return { id: Number(explicit[1]) };
+
+  const stop = new Set([
+    'task', 'tasks', 'todo', 'todos', 'the', 'and', 'for', 'with', 'this', 'that', 'please', 'mark',
+    'complete', 'completed', 'finish', 'finished', 'close', 'closing', 'reopen', 'delete', 'remove',
+    'cancel', 'create', 'add', 'new', 'make', 'log', 'assign', 'reassign', 'change', 'update', 'set',
+    'move', 'reschedule', 'postpone', 'rename', 'edit', 'start', 'priority', 'prioritize', 'high',
+    'medium', 'low', 'due', 'tomorrow', 'today', 'week', 'done',
+  ]);
+  const words = message
+    .toLowerCase()
+    .replace(/[?.!,]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !stop.has(w));
+
+  if (words.length) {
+    const { tasks } = listTasksForActor(actor, { open_only: true });
+    const matches = tasks.filter((t) => words.some((w) => t.title.toLowerCase().includes(w)));
+    if (matches.length === 1) return { id: matches[0].id };
+    if (matches.length > 1) {
+      return {
+        error:
+          `I found ${matches.length} matching tasks: ` +
+          matches.slice(0, 6).map((t) => `#${t.id} "${t.title}"`).join(', ') +
+          '. Please give me the task number.',
+      };
+    }
+  }
+  return {
+    error:
+      'Which task? Give me its number or part of its title, e.g. "Complete task 4" ' +
+      'or "Mark the follow-up call task complete".',
+  };
+}
+
+/** Picks the complaint a message is about from a scoped list. */
+function matchComplaint(rows: any[], message: string): { hit?: any; options?: any[] } {
+  const q = message.toLowerCase();
+  const byName = rows.filter((r) => r.client_name && q.includes(String(r.client_name).toLowerCase()));
+  if (byName.length === 1) return { hit: byName[0] };
+  if (byName.length > 1) return { options: byName.slice(0, 6) };
+
+  const byCompany = rows.filter((r) => r.company && q.includes(String(r.company).toLowerCase()));
+  if (byCompany.length === 1) return { hit: byCompany[0] };
+  if (byCompany.length > 1) return { options: byCompany.slice(0, 6) };
+  return {};
+}
+
+// ---- Task writes ----------------------------------------------------------
+
+async function handleTaskCreate(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const title = extractTaskTitle(message);
+  if (!title) {
+    return {
+      reply:
+        'What should the task say? Try: Add a task "Call Restaurant ABC" tomorrow, ' +
+        'or "Create a task to send the proposal for Northwind next Monday".',
+      intent: 'task_create',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const leadId = findLeadId(actor, message);
+  const assignees = resolveEmployeeIds(message);
+  const assignedTo = assignees.length === 1 ? assignees[0] : null;
+  const due = extractDate(message);
+  const priority = extractPriority(message);
+
+  const { task, assignedToAnother } = await create_task(actor, {
+    title,
+    due_date: due,
+    priority,
+    assigned_to: assignedTo,
+    lead_id: leadId,
+  });
+
+  const lines = [
+    `Task created: "${task.title}"`,
+    `- Due: ${task.due_date}`,
+    `- Priority: ${task.priority}`,
+    `- Owner: ${task.assigned_to_name ?? actor.name ?? 'you'}`,
+  ];
+  if (task.lead_name) lines.push(`- Deal: ${task.lead_name}`);
+  lines.push(assignedToAnother ? '\nI notified the assignee.' : "\nIt's on your board now.");
+
+  return {
+    reply: lines.join('\n'),
+    intent: 'task_create',
+    meetingIds: [],
+    mutated: true,
+    changed: 'tasks',
+  };
+}
+
+async function handleTaskUpdate(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const target = resolveTaskTarget(actor, message);
+  if ('error' in target) {
+    return { reply: target.error, intent: 'task_update', meetingIds: [], mutated: false };
+  }
+
+  const q = message.toLowerCase();
+  const patch: {
+    title?: string;
+    status?: string;
+    priority?: string;
+    due_date?: string;
+    assigned_to?: number;
+  } = {};
+
+  if (/\b(reopen|re-open|not done|undone|pending|back to pending)\b/.test(q)) patch.status = 'pending';
+  else if (/\b(in progress|in-progress|started|start|working on|begin)\b/.test(q)) patch.status = 'in_progress';
+  else if (/\b(complete|completed|finish|finished|done|close)\b/.test(q)) patch.status = 'completed';
+  else {
+    const s = q.match(/\bstatus\s*(?:to|as|:|=)?\s*(pending|in[ _-]?progress|completed)\b/);
+    if (s) patch.status = s[1].replace(/[ _-]/g, '') === 'inprogress' ? 'in_progress' : s[1];
+  }
+
+  const priority = extractPriority(message);
+  if (priority) patch.priority = priority;
+
+  const due = extractDate(message);
+  if (due) patch.due_date = due;
+
+  const assignees = resolveEmployeeIds(message);
+  if (assignees.length === 1) patch.assigned_to = assignees[0];
+
+  if (Object.keys(patch).length === 0) {
+    return {
+      reply:
+        'What should change on that task? I can complete it, reopen it, set its priority, ' +
+        'move its due date or (as an admin) reassign it. E.g. "Complete task 4" or ' +
+        '"Move task 4 to tomorrow".',
+      intent: 'task_update',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const { task, changes } = await update_task(actor, target.id, patch);
+
+  const summary = changes.length
+    ? changes.map((c) => `- ${c}`).join('\n')
+    : '- saved';
+  return {
+    reply:
+      `Updated task #${task.id} "${task.title}".\n${summary}\n- Due: ${task.due_date} ` +
+      `| Priority: ${task.priority} | Status: ${task.status}` +
+      (task.assigned_to_name ? ` | Owner: ${task.assigned_to_name}` : ''),
+    intent: 'task_update',
+    meetingIds: [],
+    mutated: true,
+    changed: 'tasks',
+  };
+}
+
+async function handleTaskDelete(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const target = resolveTaskTarget(actor, message);
+  if ('error' in target) {
+    return { reply: target.error, intent: 'task_delete', meetingIds: [], mutated: false };
+  }
+  const { task } = await delete_task(actor, target.id);
+  return {
+    reply: `Deleted task #${target.id} "${task.title}".`,
+    intent: 'task_delete',
+    meetingIds: [],
+    mutated: true,
+    changed: 'tasks',
+  };
+}
+
+// ---- Lead / client writes -------------------------------------------------
+
+async function handleLeadUpdate(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const leadId = findLeadId(actor, message);
+  if (!leadId) {
+    return {
+      reply:
+        'Which client should I update? Try: Set client "Restaurant ABC" status to Negotiation, ' +
+        'or "Change deal 12 value to 50000".',
+      intent: 'lead_update',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const patch: {
+    status?: string;
+    priority?: string;
+    estimated_value?: number;
+    probability?: number;
+    expected_close_date?: string;
+    region?: string;
+  } = {};
+
+  const status = extractLeadStatus(message);
+  if (status) patch.status = status;
+
+  const priority = extractPriority(message);
+  if (priority) patch.priority = priority;
+
+  const money = extractMoney(message);
+  if (money !== null) patch.estimated_value = money;
+
+  const percent = extractPercent(message);
+  if (percent !== null) patch.probability = percent;
+
+  const region = extractRegion(message);
+  if (region) patch.region = region;
+
+  const date = extractDate(message);
+  if (date && /\b(close|closing|expected)\b/.test(message.toLowerCase())) {
+    patch.expected_close_date = date;
+  }
+
+  const { lead, changes } = await update_lead(actor, leadId, patch);
+  return {
+    reply:
+      `Updated ${lead.name}${lead.company ? ` (${lead.company})` : ''}:\n` +
+      changes.map((c) => `- ${c}`).join('\n') +
+      `\n\nStatus: ${lead.status} | Priority: ${lead.priority} | Value: ${formatMoney(
+        lead.estimated_value
+      )}` +
+      (lead.assigned_to_name ? ` | Owner: ${lead.assigned_to_name}` : ''),
+    intent: 'lead_update',
+    meetingIds: [],
+    mutated: true,
+    changed: 'leads',
+  };
+}
+
+async function handleLeadNote(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const leadId = findLeadId(actor, message);
+  if (!leadId) {
+    return {
+      reply:
+        'Which client is the note for? Try: Add a note to "Restaurant ABC" saying we agreed ' +
+        'a follow-up call next week.',
+      intent: 'lead_note',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  const body = extractBody(message);
+  if (!body || body.length < 2) {
+    return {
+      reply: 'What should the note say? Try: Add a note to "Restaurant ABC": they want a demo.',
+      intent: 'lead_note',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const { lead } = await add_lead_note(actor, leadId, body);
+  return {
+    reply: `Note added to ${lead.name}${lead.company ? ` (${lead.company})` : ''}: "${body}"`,
+    intent: 'lead_note',
+    meetingIds: [],
+    mutated: true,
+    changed: 'leads',
+  };
+}
+
+async function handleLeadAssign(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const leadId = findLeadId(actor, message);
+  if (!leadId) {
+    return {
+      reply: 'Which client should I reassign? Try: Assign client "Restaurant ABC" to Sarah.',
+      intent: 'lead_assign',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const assignees = resolveEmployeeIds(message);
+  if (assignees.length === 0) {
+    return {
+      reply:
+        'Who should own it? Try: Assign client "Restaurant ABC" to Sarah. ' +
+        '(Say "unassign" to remove the current owner.)',
+      intent: 'lead_assign',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  if (assignees.length > 1) {
+    return {
+      reply: 'Please name exactly one owner, e.g. "Assign client ABC to Sarah".',
+      intent: 'lead_assign',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const { lead, assigneeName, unchanged } = await assign_lead(actor, leadId, assignees[0]);
+  if (unchanged) {
+    return {
+      reply: `${lead.name} is already owned by ${lead.assigned_to_name ?? 'that person'}.`,
+      intent: 'lead_assign',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  return {
+    reply: `${lead.name}${lead.company ? ` (${lead.company})` : ''} is now owned by ${
+      assigneeName ?? 'the new owner'
+    }. I notified them and the admins.`,
+    intent: 'lead_assign',
+    meetingIds: [],
+    mutated: true,
+    changed: 'leads',
+  };
+}
+
+// ---- Complaint writes -----------------------------------------------------
+
+async function findComplaintOrReply(
+  user: UserPayload,
+  message: string,
+  intent: SchedulingIntent,
+  status: 'Active' | 'Resolved'
+): Promise<ChatbotReply | { complaint: any }> {
+  const rows = await listComplaints(user, status);
+  const { hit, options } = matchComplaint(rows as any[], message);
+  if (hit) return { complaint: hit };
+  if (options && options.length > 1) {
+    return {
+      reply:
+        `That could be more than one complaint: ` +
+        options.map((o: any) => `${o.client_name}`).join(', ') +
+        '. Please name the client exactly.',
+      intent,
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  return {
+    reply:
+      `I could not find a ${status.toLowerCase()} complaint matching that client in your scope. ` +
+      'Try "show active complaints" first.',
+    intent,
+    meetingIds: [],
+    mutated: false,
+  };
+}
+
+async function handleComplaintResolve(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const user = asUserPayload(actor);
+  const found = await findComplaintOrReply(user, message, 'complaint_resolve', 'Active');
+  if ('reply' in found) return found;
+
+  const ok = await resolveComplaint(user, found.complaint.id);
+  if (!ok) {
+    return {
+      reply: `I could not resolve the complaint for ${found.complaint.client_name}. It may already be closed or outside your access.`,
+      intent: 'complaint_resolve',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  return {
+    reply: `Resolved the complaint for ${found.complaint.client_name}${
+      found.complaint.company ? ` (${found.complaint.company})` : ''
+    }. It has moved to the Resolved tab.`,
+    intent: 'complaint_resolve',
+    meetingIds: [],
+    mutated: true,
+    changed: 'all',
+  };
+}
+
+async function handleComplaintReply(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const user = asUserPayload(actor);
+  const found = await findComplaintOrReply(user, message, 'complaint_reply', 'Active');
+  if ('reply' in found) return found;
+
+  const body = extractBody(message);
+  if (!body || body.length < 2) {
+    return {
+      reply:
+        'What should I tell the client? Try: Reply to the complaint for "Restaurant ABC" ' +
+        'saying we are sending a technician tomorrow.',
+      intent: 'complaint_reply',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const sent = await sendStaffMessage(user, found.complaint.id, body);
+  if (!sent) {
+    return {
+      reply: 'I could not send that message. Please try again from the Complaints page.',
+      intent: 'complaint_reply',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  return {
+    reply: `Reply sent to ${found.complaint.client_name}${
+      found.complaint.company ? ` (${found.complaint.company})` : ''
+    }: "${body}"`,
+    intent: 'complaint_reply',
+    meetingIds: [],
+    mutated: true,
+    changed: 'all',
+  };
+}
+
+// ---- Routing rules + automations ------------------------------------------
+
+function parseRuleField(message: string): { field_name: string; field_value: string } | null {
+  const q = message.toLowerCase();
+  const field = /\bcompany\b/.test(q) ? 'company' : /\bsource\b/.test(q) ? 'source' : 'region';
+
+  const quoted = message.match(/["“”]([^"“”]{1,60})["“”]/);
+  if (quoted) return { field_name: field, field_value: quoted[1].trim() };
+
+  if (field === 'region') {
+    const region = REGION_VALUES.find((r) => new RegExp(`\\b${r.toLowerCase()}\\b`).test(q));
+    return region ? { field_name: 'region', field_value: region } : null;
+  }
+
+  const m = message.match(new RegExp(`\\b${field}\\s+(.{2,60}?)\\s+(?:to|for|assign)`, 'i'));
+  return m ? { field_name: field, field_value: m[1].trim() } : null;
+}
+
+async function handleRuleCreate(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const parsed = parseRuleField(message);
+  const assignees = resolveEmployeeIds(message);
+
+  if (!parsed || assignees.length !== 1) {
+    return {
+      reply:
+        'A routing rule needs a field, a value and exactly one assignee. Try: ' +
+        'Add a routing rule: region West to Sarah, or "Create a routing rule for source ' +
+        'Website assign to Faisal".',
+      intent: 'rule_create',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+
+  const { rule } = await create_assignment_rule(actor, {
+    field_name: parsed.field_name,
+    field_value: parsed.field_value,
+    assign_to_user_id: assignees[0],
+  });
+
+  return {
+    reply:
+      `Routing rule created: ${rule.field_name} = "${rule.field_value}" -> ` +
+      `${rule.assign_to_name ?? 'assignee'} (priority ${rule.priority}, ` +
+      `${rule.is_active ? 'active' : 'inactive'}).`,
+    intent: 'rule_create',
+    meetingIds: [],
+    mutated: true,
+    changed: 'staff',
+  };
+}
+
+async function handleRuleToggle(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const idMatch = message.match(/\brules?\s*#?\s*(\d+)\b/i) || message.match(/#\s*(\d+)\b/);
+  if (!idMatch) {
+    return {
+      reply: 'Which routing rule? Say "disable routing rule 3". Ask "show routing rules" for the list.',
+      intent: 'rule_toggle',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  const q = message.toLowerCase();
+  const off = /\b(disable|deactivate|turn off|switch off|pause|stop)\b/.test(q);
+  const { rule } = await set_assignment_rule_active(actor, Number(idMatch[1]), !off);
+  return {
+    reply: `Routing rule #${rule.id} (${rule.field_name} = "${rule.field_value}") is now ${
+      rule.is_active ? 'active' : 'inactive'
+    }.`,
+    intent: 'rule_toggle',
+    meetingIds: [],
+    mutated: true,
+    changed: 'staff',
+  };
+}
+
+async function handleRuleDelete(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const idMatch = message.match(/\brules?\s*#?\s*(\d+)\b/i) || message.match(/#\s*(\d+)\b/);
+  if (!idMatch) {
+    return {
+      reply: 'Which routing rule? Say "delete routing rule 3". Ask "show routing rules" for the list.',
+      intent: 'rule_delete',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  const { rule } = await delete_assignment_rule(actor, Number(idMatch[1]));
+  return {
+    reply: `Deleted routing rule #${rule.id} (${rule.field_name} = "${rule.field_value}").`,
+    intent: 'rule_delete',
+    meetingIds: [],
+    mutated: true,
+    changed: 'staff',
+  };
+}
+
+function handleAutomationToggle(actor: SchedulingActor, message: string): ChatbotReply {
+  const idMatch = message.match(/\bautomations?\s*#?\s*(\d+)\b/i) || message.match(/#\s*(\d+)\b/);
+  if (!idMatch) {
+    return {
+      reply:
+        'Which automation? Say "disable automation 2". Ask "show automations" for the list.',
+      intent: 'automation_toggle',
+      meetingIds: [],
+      mutated: false,
+    };
+  }
+  const q = message.toLowerCase();
+  const off = /\b(disable|deactivate|turn off|switch off|pause|stop)\b/.test(q);
+  const { rule } = set_automation_rule_active(actor, Number(idMatch[1]), !off);
+  return {
+    reply: `Automation #${rule.id}${rule.name ? ` "${rule.name}"` : ''} is now ${
+      rule.is_active ? 'active' : 'inactive'
+    }.`,
+    intent: 'automation_toggle',
+    meetingIds: [],
+    mutated: true,
+    changed: 'all',
+  };
+}
+
+// ---- Expanded reads -------------------------------------------------------
+
+function handleEmployeesList(actor: SchedulingActor): ChatbotReply {
+  const staff = list_staff(actor);
+  const admins = staff.filter((s) => s.role === 'admin');
+  const employees = staff.filter((s) => s.role !== 'admin');
+
+  const render = (rows: typeof staff) =>
+    rows.map((s) => `- ${s.name}${s.email ? ` <${s.email}>` : ''}`).join('\n') || '  (none)';
+
+  return ok(
+    `Team directory (${staff.length} people):\n\n` +
+      `Admins:\n${render(admins)}\n\nEmployees:\n${render(employees)}\n\n` +
+      `Ask "what is Sarah working on?" for someone's workload.`,
+    'employees_list'
+  );
+}
+
+function handleEmployeeWorkload(actor: SchedulingActor, message: string): ChatbotReply {
+  const mentioned = resolveEmployeeIds(message);
+  if (mentioned.length > 1) {
+    return ok('Please ask about one person at a time.', 'employee_workload');
+  }
+
+  const targetId = mentioned.length === 0 ? actor.id : mentioned[0];
+  const { employee, clients, tasks, counts } = get_employee_workload(actor, targetId);
+
+  const clientLines = clients.length
+    ? clients
+        .slice(0, 12)
+        .map((c: any) => `- ${c.name}${c.company ? ` (${c.company})` : ''} - ${c.status} - ${formatMoney(c.estimated_value)}`)
+        .join('\n')
+    : '  No clients assigned.';
+
+  const taskLines = tasks.length
+    ? tasks.slice(0, 12).map(taskLine).join('\n')
+    : '  No open tasks.';
+
+  return ok(
+    `${employee.name} (${employee.role}) - workload:\n\n` +
+      `Clients (${clients.length} shown, highest value first):\n${clientLines}\n\n` +
+      `Open tasks:\n${taskLines}\n\n` +
+      `Task totals - open: ${counts.pending + counts.inProgress}, in progress: ${counts.inProgress}, ` +
+      `overdue: ${counts.overdue}, completed: ${counts.completed}.`,
+    'employee_workload'
+  );
+}
+
+async function handleComplaintsActive(actor: SchedulingActor): Promise<ChatbotReply> {
+  const rows = (await listComplaints(asUserPayload(actor), 'Active')) as any[];
+  if (rows.length === 0) return ok('There are no active complaints in your scope.', 'complaints_active');
+
+  const lines = rows
+    .slice(0, 15)
+    .map(
+      (c) =>
+        `- ${c.client_name}${c.company ? ` (${c.company})` : ''}${c.unread_count ? ` - ${c.unread_count} unread` : ''}` +
+        `${c.assigned_to_name ? ` - handler: ${c.assigned_to_name}` : ''}`
+    );
+
+  return ok(
+    `Active complaints (${rows.length}):\n\n${lines.join('\n')}\n\n` +
+      `Say "resolve the complaint for <client>" or "reply to the complaint for <client>: <message>".`,
+    'complaints_active'
+  );
+}
+
+async function handleComplaintsTotals(actor: SchedulingActor): Promise<ChatbotReply> {
+  const user = asUserPayload(actor);
+  const active = (await listComplaints(user, 'Active')) as any[];
+  const resolved = (await listComplaints(user, 'Resolved')) as any[];
+
+  const unread = active.reduce((sum, c) => sum + (Number(c.unread_count) || 0), 0);
+  const busiest = [...active]
+    .filter((c) => c.assigned_to_name)
+    .reduce<Record<string, number>>((acc, c) => {
+      acc[c.assigned_to_name] = (acc[c.assigned_to_name] || 0) + 1;
+      return acc;
+    }, {});
+
+  const busiestLines = Object.entries(busiest)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([name, count]) => `- ${name}: ${count}`)
+    .join('\n');
+
+  return ok(
+    `Complaints in your scope:\n\n` +
+      `Active: ${active.length}\nResolved: ${resolved.length}\nUnread client messages: ${unread}\n\n` +
+      (busiestLines ? `Active by handler:\n${busiestLines}\n\n` : '') +
+      `Say "show active complaints" for the list.`,
+    'complaints_totals'
+  );
+}
+
+async function handleComplaintHistory(actor: SchedulingActor, message: string): Promise<ChatbotReply> {
+  const user = asUserPayload(actor);
+  const active = (await listComplaints(user, 'Active')) as any[];
+  const resolved = (await listComplaints(user, 'Resolved')) as any[];
+  const { hit, options } = matchComplaint([...active, ...resolved], message);
+
+  if (!hit) {
+    return ok(
+      options && options.length
+        ? `That could be more than one complaint: ${options.map((o: any) => o.client_name).join(', ')}. Please name the client exactly.`
+        : 'I could not find a complaint for that client in your scope. Try "show active complaints".',
+      'complaint_history'
+    );
+  }
+
+  const history = (await getComplaintHistory(user, hit.id)) as any[] | null;
+  if (!history) {
+    return ok('I could not load that complaint thread.', 'complaint_history');
+  }
+
+  const lines = history
+    .slice(-12)
+    .map((h) => {
+      if (h.kind === 'event') {
+        const who = h.actor_name ? ` by ${h.actor_name}` : '';
+        return `- [${h.event_type}]${who}${h.note ? `: ${h.note}` : ''}`;
+      }
+      const who = h.sender_type === 'client' ? h.client_name ?? 'Client' : h.sender_name ?? 'Staff';
+      return `- ${who}: ${h.body ?? ''}`;
+    })
+    .join('\n');
+
+  return ok(
+    `Complaint history for ${hit.client_name}${hit.company ? ` (${hit.company})` : ''} ` +
+      `[${hit.status}]:\n\n${lines || '  No messages yet.'}`,
+    'complaint_history'
+  );
+}
+
+async function handleRulesList(actor: SchedulingActor): Promise<ChatbotReply> {
+  const rules = await list_assignment_rules(actor);
+  if (rules.length === 0) return ok('No routing rules configured yet.', 'rules_list');
+
+  const lines = rules.map(
+    (r: any) =>
+      `- #${r.id} ${r.field_name} = "${r.field_value}" -> ${r.assign_to_name ?? 'assignee'} ` +
+      `(priority ${r.priority}, ${r.is_active ? 'active' : 'inactive'})`
+  );
+
+  return ok(
+    `Routing rules (${rules.length}), highest priority first:\n\n${lines.join('\n')}\n\n` +
+      `Say "disable routing rule <id>" or "add a routing rule: region West to Sarah".`,
+    'rules_list'
+  );
+}
+
+function handleAutomationsList(actor: SchedulingActor): ChatbotReply {
+  const rules = list_automation_rules(actor);
+  if (rules.length === 0) return ok('No automations configured yet.', 'automations_list');
+
+  const lines = rules.map(
+    (r: any) =>
+      `- #${r.id} ${r.name ?? r.trigger_event ?? 'automation'} ` +
+      `(${r.is_active ? 'active' : 'inactive'})`
+  );
+
+  return ok(
+    `Automations (${rules.length}):\n\n${lines.join('\n')}\n\n` +
+      `Say "disable automation <id>" to pause one.`,
+    'automations_list'
+  );
+}
+
+function handleTopDeals(actor: SchedulingActor, message: string): ChatbotReply {
+  const limitMatch = message.match(/\b(\d{1,2})\b/);
+  const limit = limitMatch ? Math.min(50, Math.max(1, Number(limitMatch[1]))) : 10;
+  const deals = list_top_deals(actor, limit);
+  if (deals.length === 0) return ok('There are no open deals in your scope.', 'crm_top_deals');
+
+  const lines = deals.map(
+    (d) =>
+      `- ${d.name}${d.company ? ` (${d.company})` : ''} - ${formatMoney(d.estimated_value)} ` +
+      `- ${d.probability}% - ${d.status}` +
+      (d.expected_close_date ? ` - closes ${d.expected_close_date}` : '') +
+      (d.assigned_to_name ? ` - ${d.assigned_to_name}` : '')
+  );
+
+  return ok(
+    `Biggest open deals (top ${deals.length}):\n\n${lines.join('\n')}`,
+    'crm_top_deals'
+  );
+}
+
+function handleDealsClosingSoon(actor: SchedulingActor, message: string): ChatbotReply {
+  const daysMatch = message.match(/\b(\d{1,3})\s*days?\b/);
+  const monthMatch = /\bthis month\b/.test(message.toLowerCase());
+  const days = daysMatch ? Number(daysMatch[1]) : monthMatch ? 31 : 30;
+
+  const deals = list_deals_closing_soon(actor, days);
+  if (deals.length === 0) {
+    return ok(`No open deals are expected to close in the next ${days} days.`, 'crm_closing_soon');
+  }
+
+  const lines = deals.map(
+    (d) =>
+      `- ${d.expected_close_date} - ${d.name}${d.company ? ` (${d.company})` : ''} - ` +
+      `${formatMoney(d.estimated_value)} - ${d.probability}%` +
+      (d.assigned_to_name ? ` - ${d.assigned_to_name}` : '')
+  );
+
+  const total = deals.reduce((sum, d) => sum + Number(d.estimated_value || 0), 0);
+  return ok(
+    `Deals closing in the next ${days} days (${deals.length}, ${formatMoney(total)}):\n\n${lines.join('\n')}`,
+    'crm_closing_soon'
+  );
+}
+
+function handleProposals(actor: SchedulingActor): ChatbotReply {
+  const proposals = list_proposals(actor, { limit: 15 });
+  if (proposals.length === 0) return ok('There are no proposals in your scope.', 'crm_proposals');
+
+  const lines = proposals.map(
+    (p) =>
+      `- ${p.title ?? `Proposal #${p.id}`} - ${p.status}` +
+      (p.total_amount !== null && p.total_amount !== undefined
+        ? ` - ${formatMoney(p.total_amount)}`
+        : '') +
+      (p.lead_name ? ` - ${p.lead_name}` : p.company_name ? ` - ${p.company_name}` : '')
+  );
+
+  return ok(`Proposals (${proposals.length}):\n\n${lines.join('\n')}`, 'crm_proposals');
+}
+
+function handleForecast(actor: SchedulingActor): ChatbotReply {
+  const rows = get_pipeline_forecast(actor);
+  if (rows.length === 0) return ok('There is no open pipeline in your scope.', 'crm_forecast');
+
+  const total = rows.reduce((sum, r) => sum + Number(r.total_value || 0), 0);
+  const weighted = rows.reduce((sum, r) => sum + Number(r.weighted_value || 0), 0);
+  const lines = rows.map(
+    (r) =>
+      `- ${r.status}: ${r.deal_count} deal${r.deal_count === 1 ? '' : 's'} - ` +
+      `${formatMoney(r.total_value)} (weighted ${formatMoney(r.weighted_value)})`
+  );
+
+  return ok(
+    `Pipeline by stage:\n\n${lines.join('\n')}\n\n` +
+      `Total open: ${formatMoney(total)} | Weighted forecast: ${formatMoney(weighted)}`,
+    'crm_forecast'
+  );
+}
+
+function handleConversion(actor: SchedulingActor): ChatbotReply {
+  const s = get_conversion_stats(actor);
+  return ok(
+    `Win / loss conversion:\n\n` +
+      `Won: ${s.won_count} (${formatMoney(s.won_value)})\n` +
+      `Lost: ${s.lost_count} (${formatMoney(s.lost_value)})\n` +
+      `Open: ${s.open_count}\n` +
+      `Win rate: ${s.win_rate}% of decided deals`,
+    'crm_conversion'
+  );
+}
+
 function helpReply(actor: SchedulingActor): ChatbotReply {
   const scheduleExamples = [
     'What meetings do I have today?',
@@ -1227,39 +2358,48 @@ function helpReply(actor: SchedulingActor): ChatbotReply {
 
   const crmExamples = [
     'How much profit are we making?',
-    'How many clients do we have?',
     'How many clients by status?',
-    'Show me my clients',
-    'Show me negotiation clients',
-    'Performance by region',
+    'Show me my biggest deals',
+    'Which deals are closing this month?',
+    'Show me the pipeline forecast',
+    'What is our win rate?',
     'Tell me about <client name>',
-    'Give me a dashboard summary',
+    'Give me the team directory',
   ];
 
-  const writeExamples =
-    actor.role === 'admin'
+  const complaintsExamples = [
+    'Show me active complaints',
+    'How many complaints do we have?',
+    'Show the complaint history for <client>',
+  ];
+
+  const writeExamples = [
+    'Add a task "Call Restaurant ABC" tomorrow',
+    'Complete task 4',
+    'Add a note to <client>: they want a demo',
+    'Set client <name> status to Negotiation',
+    ...(actor.role === 'admin'
       ? [
+          'Assign client <name> to Sarah',
+          'Show routing rules',
+          'Add a routing rule: region West to Sarah',
+          'Disable automation 2',
           'Schedule a meeting "Client discussion" with Restaurant ABC tomorrow at 6 PM with Sarah',
-          'Reschedule meeting 3 to tomorrow at 5 PM',
-          'Cancel meeting 4',
           'Reassign meeting 3 to Sarah',
-          'Team performance',
         ]
-      : [
-          'Schedule a meeting "Client review" tomorrow at 4 PM',
-          'Reschedule meeting 3 to tomorrow at 5 PM',
-          'Cancel meeting 4',
-          '(Reassigning a meeting to other people is admin-only.)',
-        ];
+      : ['Schedule a meeting "Client review" tomorrow at 4 PM']),
+  ];
 
   return {
     reply:
-      `Hi ${actor.name ?? 'there'} - I answer questions about your meetings, your tasks and your CRM ` +
-      `numbers, using only the records you are authorized to see.\n\n` +
+      `Hi ${actor.name ?? 'there'} - I answer questions about your clients, employees, schedule, ` +
+      `tasks, deals, complaints and analytics, using only the records you are authorized to see. ` +
+      `I can also make changes for you (add tasks and notes, update clients, resolve complaints).\n\n` +
       `Meetings:\n${scheduleExamples.map((e) => `- ${e}`).join('\n')}\n\n` +
       `Tasks:\n${taskExamples.map((e) => `- ${e}`).join('\n')}` +
       (actor.role === 'admin' ? '\n- What tasks does Sarah have?\n' : '\n') +
       `\nCRM numbers:\n${crmExamples.map((e) => `- ${e}`).join('\n')}\n\n` +
+      `Complaints:\n${complaintsExamples.map((e) => `- ${e}`).join('\n')}\n\n` +
       `Actions:\n${writeExamples.map((e) => `- ${e}`).join('\n')}`,
     intent: 'help',
     meetingIds: [],
@@ -1350,6 +2490,55 @@ export async function handleSchedulingMessage(
         return handleEmployeeTasks(actor, text);
       case 'task_action':
         return handleTaskAction();
+      // ---- Expanded CRM assistant -------------------------------------------
+      case 'task_create':
+        return await handleTaskCreate(actor, text);
+      case 'task_update':
+        return await handleTaskUpdate(actor, text);
+      case 'task_delete':
+        return await handleTaskDelete(actor, text);
+      case 'lead_update':
+        return await handleLeadUpdate(actor, text);
+      case 'lead_note':
+        return await handleLeadNote(actor, text);
+      case 'lead_assign':
+        return await handleLeadAssign(actor, text);
+      case 'complaint_resolve':
+        return await handleComplaintResolve(actor, text);
+      case 'complaint_reply':
+        return await handleComplaintReply(actor, text);
+      case 'complaints_active':
+        return await handleComplaintsActive(actor);
+      case 'complaints_totals':
+        return await handleComplaintsTotals(actor);
+      case 'complaint_history':
+        return await handleComplaintHistory(actor, text);
+      case 'rule_create':
+        return await handleRuleCreate(actor, text);
+      case 'rule_toggle':
+        return await handleRuleToggle(actor, text);
+      case 'rule_delete':
+        return await handleRuleDelete(actor, text);
+      case 'rules_list':
+        return await handleRulesList(actor);
+      case 'automation_toggle':
+        return handleAutomationToggle(actor, text);
+      case 'automations_list':
+        return handleAutomationsList(actor);
+      case 'employees_list':
+        return handleEmployeesList(actor);
+      case 'employee_workload':
+        return handleEmployeeWorkload(actor, text);
+      case 'crm_top_deals':
+        return handleTopDeals(actor, text);
+      case 'crm_closing_soon':
+        return handleDealsClosingSoon(actor, text);
+      case 'crm_proposals':
+        return handleProposals(actor);
+      case 'crm_forecast':
+        return handleForecast(actor);
+      case 'crm_conversion':
+        return handleConversion(actor);
       default:
         // Last chance: the message may name a client without using the word
         // "client" (e.g. "tell me about Marcus Sterling"). Resolve it against
@@ -1359,9 +2548,12 @@ export async function handleSchedulingMessage(
         }
         return {
           reply:
-            'I can answer questions about your meetings, your tasks and your CRM numbers.\n\n' +
+            'I can answer questions about your meetings, clients, employees, tasks, deals, ' +
+            'complaints and analytics - and I can make changes for you.\n\n' +
             'Try: "what meetings do I have today", "what tasks are due today", ' +
-            '"how much revenue do we have", "how many clients by status", or "show me <client name>".',
+            '"show me my biggest deals", "which deals are closing this month", ' +
+            '"show me active complaints", "add a task to call Restaurant ABC tomorrow", ' +
+            'or "set client <name> status to Negotiation".',
           intent: 'unknown',
           meetingIds: [],
           mutated: false,
@@ -1430,16 +2622,17 @@ export function suggestedQuestions(actor: SchedulingActor): string[] {
   const business = [
     'How much profit are we making?',
     'How many clients by status?',
-    'Show me my clients',
+    'Show me my biggest deals',
   ];
 
   if (actor.role !== 'admin') {
     return [
       ...scheduling.slice(0, 2),
-      tasks[0],
+      'Add a task "Call client" tomorrow',
       business[0],
       'Which clients am I handling?',
       tasks[1],
+      'Show me active complaints',
     ];
   }
 
@@ -1448,8 +2641,9 @@ export function suggestedQuestions(actor: SchedulingActor): string[] {
     tasks[0],
     tasks[1],
     business[0],
-    business[1],
-    'Team performance',
+    'Which deals are closing this month?',
+    'Show me active complaints',
+    'Show routing rules',
     'Schedule a meeting "Client discussion" with Restaurant ABC tomorrow at 6 PM with Sarah',
   ];
 }

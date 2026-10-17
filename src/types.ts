@@ -693,13 +693,15 @@ export interface MeetingReminder {
   lead_company: string | null;
 }
 
-/** One turn in the scheduling chatbot conversation. */
+/** One turn in the CRM chatbot conversation. */
 export interface ChatbotMessage {
   id: string;
   role: 'user' | 'bot';
   text: string;
   meetingIds?: number[];
   mutated?: boolean;
+  /** Set on a mutation: which surface the UI should refresh. */
+  changed?: 'meetings' | 'tasks' | 'leads' | 'staff' | 'all';
   createdAt: number;
 }
 

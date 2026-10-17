@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ChatbotMessage } from '../types';
+import { broadcastDataChanged } from '../utils/liveSync';
 
 interface ScheduleChatbotPageProps {
   /** Lets the chatbot hand the user off to the calendar view. */
@@ -23,13 +24,13 @@ let messageCounter = 0;
 const nextId = () => `msg-${++messageCounter}`;
 
 /**
- * Scheduling chatbot.
+ * CRM chatbot page.
  *
  * Security note: this UI only sends natural language to
  * POST /api/chatbot/scheduling. The server resolves the logged-in user from the
  * JWT and routes the request through the same permission-checked service
- * actions the calendar uses, so the assistant can never read or write data the
- * employee is not allowed to see.
+ * actions the REST routes use, so the assistant can never read or write data
+ * the employee is not allowed to see.
  */
 export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
   onOpenMeeting,
@@ -115,14 +116,20 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
           text: data.reply,
           meetingIds: data.meetingIds || [],
           mutated: Boolean(data.mutated),
+          changed: data.changed,
           createdAt: Date.now(),
         },
       ]);
 
-      // The chatbot may have created/rescheduled something - notify the app so
-      // the calendar refreshes immediately.
+      // The assistant may have changed data - refresh the affected views. A
+      // meeting change also notifies the calendar; everything else broadcasts
+      // its exact scope so only the affected list refetches.
       if (data.mutated) {
-        window.dispatchEvent(new CustomEvent('crm:meetings-changed'));
+        const scope = data.changed || 'all';
+        if (scope === 'meetings' || scope === 'all') {
+          window.dispatchEvent(new CustomEvent('crm:meetings-changed'));
+        }
+        broadcastDataChanged(scope === 'meetings' ? 'all' : scope);
       }
     } catch (err: any) {
       setMessages((prev) => [
@@ -144,11 +151,12 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
       <div className="border-b border-slate-200 dark:border-slate-700 pb-4">
         <h1 className="flex items-center gap-2 text-xl font-bold tracking-tight text-slate-900 dark:text-white">
           <Sparkles className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-          CRM Scheduling Assistant
+          CRM Assistant
         </h1>
         <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          Ask about your meetings and let the assistant handle the rest. Answers are limited to
-          what you are authorized to see.
+          Ask about clients, employees, schedule, tasks, deals, complaints or analytics - and make
+          changes like adding tasks, notes and rules. Answers are limited to what you are
+          authorized to see.
         </p>
       </div>
 
@@ -178,8 +186,8 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
                   Hi {user?.name?.split(' ')[0] || 'there'}!
                 </p>
                 <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  I can answer questions about the meetings you are assigned to and, for admins,
-                  schedule or update them.
+                  I answer questions about your whole CRM and can act on them - add tasks and notes,
+                  update clients, resolve complaints, manage your meetings.
                 </p>
                 <div className="mt-4 flex flex-wrap justify-center gap-1.5">
                   {suggestions.slice(0, 5).map((s) => (
@@ -212,7 +220,7 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
                   <p className="whitespace-pre-line">{msg.text}</p>
                   {msg.mutated && (
                     <p className="mt-1.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
-                      Calendar updated
+                      {msg.changed === 'meetings' ? 'Calendar updated' : 'Changes saved'}
                     </p>
                   )}
                   {msg.role === 'bot' && (msg.meetingIds?.length ?? 0) > 0 && onOpenMeeting && (
@@ -240,7 +248,7 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
                 </span>
                 <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm bg-slate-50 dark:bg-slate-800/50 px-3.5 py-2.5 text-xs text-slate-500 dark:text-slate-400">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
-                  Checking your schedule...
+                  Working on it...
                 </div>
               </div>
             )}
@@ -257,7 +265,7 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') sendMessage(input);
                 }}
-                placeholder="e.g. What meetings do I have tomorrow?"
+                placeholder="e.g. Add a task to call Restaurant ABC tomorrow"
                 className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
               />
               <button
@@ -286,12 +294,12 @@ export const ScheduleChatbotPage: React.FC<ScheduleChatbotPageProps> = ({
               {isAdmin ? 'Administrator' : 'Employee'}).
             </p>
             <ul className="mt-2 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <li>- You only see meetings you are assigned to.</li>
-              <li>- Reminders reach only the assigned employees.</li>
+              <li>- You only see clients, tasks and meetings within your access.</li>
+              <li>- Notifications and reminders reach only the right people.</li>
               {isAdmin ? (
-                <li>- As an admin you can also create, reschedule, cancel and reassign meetings.</li>
+                <li>- As an admin you can also reassign clients, manage routing rules and automations, and schedule or move meetings.</li>
               ) : (
-                <li>- Scheduling changes require an admin.</li>
+                <li>- Reassigning clients and managing rules require an admin.</li>
               )}
             </ul>
           </div>
