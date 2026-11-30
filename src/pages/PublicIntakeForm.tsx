@@ -130,6 +130,26 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
     }
   };
 
+  // Strip a trailing " N" (space + number) from field labels, e.g. "Name 0" → "Name".
+  // Only used for display — the raw label is still used for field matching/submission.
+  const cleanLabel = (label: string) => label.replace(/\s+\d+$/, '').trim();
+
+  // Sanitize free-text input based on field semantics:
+  //  - Name fields → letters and spaces only
+  //  - Phone/tel fields → digits only
+  //  - Number fields → digits only
+  const sanitizeInput = (field: { type: string; label: string }, value: string): string => {
+    const isNameField =
+      /name/.test(field.label.toLowerCase()) &&
+      !/(company|organization|business)/.test(field.label.toLowerCase());
+    if (isNameField) return value.replace(/[^a-zA-Z\s]/g, '');
+    if (field.type === 'tel' || /phone|contact number|mobile/.test(field.label.toLowerCase())) {
+      return value.replace(/\D/g, '');
+    }
+    if (field.type === 'number') return value.replace(/\D/g, '');
+    return value;
+  };
+
   const validate = () => {
     const errs: Record<string, string> = {};
     customFields.forEach((field) => {
@@ -324,11 +344,11 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
         <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-white font-bold text-sm shadow-xs">
-              BC
+              LT
             </div>
             <div>
               <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white block leading-tight">
-                Bins CRM
+                LeadTrack Enterprise
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 block leading-tight">
                 Client Inquiry & Solutions Intake
@@ -573,7 +593,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                         return (
                           <div key={field.id} className={field.type === 'textarea' ? 'sm:col-span-2' : ''}>
                             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1" htmlFor={`intake-custom-${field.id}`}>
-                              {field.label} {field.required && <span className="text-rose-500 dark:text-rose-400">*</span>}
+                              {cleanLabel(field.label)} {field.required && <span className="text-rose-500 dark:text-rose-400">*</span>}
                             </label>
                             {field.type === 'textarea' ? (
                               <textarea
@@ -612,11 +632,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                                 id={`intake-custom-${field.id}`}
                                 value={val}
                                 onChange={(e) => {
-                                  const next = field.type === 'number'
-                                    ? e.target.value.replace(/\D/g, '')
-                                    : field.type === 'tel'
-                                      ? `${e.target.value.trimStart().startsWith('+') ? '+' : ''}${e.target.value.replace(/[^\d().\s-]/g, '')}`
-                                      : e.target.value;
+                                  const next = sanitizeInput(field, e.target.value);
                                   setCustomValues({ ...customValues, [field.id]: next });
                                   // Clear stale warning while typing; re-check on blur.
                                   if (emailDupWarning) setEmailDupWarning(null);
@@ -744,7 +760,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                     )}
                   </button>
                   <p className="mt-2 text-center text-[11px] text-slate-400 dark:text-slate-500">
-                    Protected by Bins CRM Rule Engine. Data encrypted in transit.
+                    Protected by LeadTrack Enterprise Rule Engine. Data encrypted in transit.
                   </p>
                 </div>
               </form>
@@ -755,7 +771,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
 
       {/* Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-4 text-center text-xs text-slate-400 dark:text-slate-500">
-        Bins CRM Inbound Routing System &copy; 2026. Automated Assignment Rule Engine Active.
+        LeadTrack Inbound Routing System &copy; 2026. Automated Assignment Rule Engine Active.
       </footer>
     </div>
   );
