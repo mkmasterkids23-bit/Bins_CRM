@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Plus,
   ArrowUp,
@@ -6,6 +6,7 @@ import {
   Trash2,
   Edit2,
   CheckCircle2,
+  AlertCircle,
   X,
   ListChecks,
   FormInput,
@@ -39,12 +40,18 @@ export const ClientFormSettingsPage: React.FC = () => {
   // Which employee(s) each website type routes to (admin-only). Kept next to
   // the checklist so a new type can be assigned the moment it is created —
   // the same map the Employees page edits.
-  const [assignedByType, setAssignedByType] = useState<Record<number, number[]>>({});
-  const [assignableEmployees, setAssignableEmployees] = useState<
+  const [, setAssignedByType] = useState<Record<number, number[]>>({});
+  const [, setAssignableEmployees] = useState<
     Array<{ id: number; name: string; email: string }>
   >([]);
   const [loading, setLoading] = useState(true);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; kind: 'success' | 'error' } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Monotonic guards prevent stale GET responses from overwriting newer mutation state.
+  const fetchSeqRef = useRef(0);
+  const mutationEpochRef = useRef(0);
 
   // Field modal state
   const [showFieldModal, setShowFieldModal] = useState(false);
@@ -58,12 +65,20 @@ export const ClientFormSettingsPage: React.FC = () => {
     enabled: true,
   });
   const [fieldFormError, setFieldFormError] = useState<string | null>(null);
+  const [savingField, setSavingField] = useState(false);
 
   // Checklist modal state
   const [showChecklistModal, setShowChecklistModal] = useState(false);
   const [editingChecklist, setEditingChecklist] = useState<WebsiteChecklistItem | null>(null);
   const [checklistForm, setChecklistForm] = useState({ label: '', enabled: true });
   const [checklistFormError, setChecklistFormError] = useState<string | null>(null);
+  const [savingChecklist, setSavingChecklist] = useState(false);
+
+  // In-flight row/reorder locks
+  const [togglingFieldIds, setTogglingFieldIds] = useState<Record<number, boolean>>({});
+  const [togglingChecklistIds, setTogglingChecklistIds] = useState<Record<number, boolean>>({});
+  const [reorderingFields, setReorderingFields] = useState(false);
+  const [reorderingChecklist, setReorderingChecklist] = useState(false);
 
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -74,45 +89,85 @@ export const ClientFormSettingsPage: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
-  };
+  const showToast = useCallback((message: string, kind: 'success' | 'error' = 'success') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ message, kind });
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
 
-  const fetchAll = async () => {
-    try {
-      setLoading(true);
-      const [fieldsRes, checklistRes] = await Promise.all([
-        authFetch('/api/admin/client-form/fields'),
-        authFetch('/api/admin/client-form/checklist'),
-      ]);
-      if (fieldsRes.ok) {
-        const d = await fieldsRes.json();
-        setFields(d.fields || []);
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const fetchAll = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      const seq = ++fetchSeqRef.current;
+      const epochAtStart = mutationEpochRef.current;
+      try {
+        if (!silent) setLoading(true);
+        const [fieldsRes, checklistRes] = await Promise.all([
+          authFetch('/api/admin/client-form/fields'),
+          authFetch('/api/admin/client-form/checklist'),
+        ]);
+        if (seq !== fetchSeqRef.current || epochAtStart !== mutationEpochRef.current) {
+          return;
+        }
+        const errs: string[] = [];
+        if (fieldsRes.ok) {
+          const d = await fieldsRes.json();
+          if (seq === fetchSeqRef.current && epochAtStart === mutationEpochRef.current) {
+            setFields(Array.isArray(d.fields) ? d.fields : []);
+          }
+        } else {
+          const d = await fieldsRes.json().catch(() => null);
+          errs.push(d?.error || 'Failed to load form fields');
+        }
+        if (checklistRes.ok) {
+          const d = await checklistRes.json();
+          if (seq === fetchSeqRef.current && epochAtStart === mutationEpochRef.current) {
+            setChecklist(Array.isArray(d.checklist) ? d.checklist : []);
+            setAssignedByType(d.assignedByType || {});
+            setAssignableEmployees(d.activeEmployees || []);
+          }
+        } else {
+          const d = await checklistRes.json().catch(() => null);
+          errs.push(d?.error || 'Failed to load website checklist');
+        }
+        if (seq === fetchSeqRef.current) {
+          setLoadError(errs.length > 0 ? errs.join(' · ') : null);
+        }
+      } catch (err) {
+        if (seq === fetchSeqRef.current) {
+          console.error('Failed to load client form config:', err);
+          setLoadError('Unable to load client form settings. Please check your connection and retry.');
+        }
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
-      if (checklistRes.ok) {
-        const d = await checklistRes.json();
-        setChecklist(d.checklist || []);
-        setAssignedByType(d.assignedByType || {});
-        setAssignableEmployees(d.activeEmployees || []);
-      }
-    } catch (err) {
-      console.error('Failed to load client form config:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [authFetch]
+  );
 
   useEffect(() => {
     fetchAll();
-  }, []);
+  }, [fetchAll]);
 
   useEffect(
     () =>
-      subscribeDataChanged((scope) => {
-        if (scopeMatches(scope, 'client-form-config')) fetchAll();
-      }),
-    [authFetch]
+      subscribeDataChanged(
+        (scope) => {
+          if (scopeMatches(scope, 'client-form-config')) fetchAll({ silent: true });
+        },
+        { ignoreOwn: true }
+      ),
+    [fetchAll]
   );
 
   /* ---------- Field handlers ---------- */
@@ -147,12 +202,21 @@ export const ClientFormSettingsPage: React.FC = () => {
 
   const handleSaveField = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingField) return;
     setFieldFormError(null);
     if (!fieldForm.label.trim()) {
       setFieldFormError('Field label is required');
       return;
     }
-    if (fieldForm.type === 'select' && !fieldForm.options.trim()) {
+    const normalizedOptions =
+      fieldForm.type === 'select'
+        ? fieldForm.options
+            .split(',')
+            .map((opt) => opt.trim())
+            .filter(Boolean)
+            .join(', ')
+        : '';
+    if (fieldForm.type === 'select' && !normalizedOptions) {
       setFieldFormError('Select fields need at least one option (comma separated)');
       return;
     }
@@ -162,78 +226,130 @@ export const ClientFormSettingsPage: React.FC = () => {
       type: fieldForm.type,
       required: fieldForm.required,
       placeholder: fieldForm.placeholder.trim(),
-      options: fieldForm.options.trim(),
+      options: normalizedOptions,
       enabled: fieldForm.enabled,
     };
 
+    setSavingField(true);
     try {
-      let ok = false;
-      if (editingField) {
-        const res = await authFetch(`/api/admin/client-form/fields/${editingField.id}`, {
-          method: 'PATCH',
+      const res = await authFetch(
+        editingField
+          ? `/api/admin/client-form/fields/${editingField.id}`
+          : '/api/admin/client-form/fields',
+        {
+          method: editingField ? 'PATCH' : 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
-        });
-        ok = res.ok;
-        if (!ok) {
-          const d = await res.json();
-          setFieldFormError(d.error || 'Failed to update field');
-          return;
         }
-        showToast('Field updated');
+      );
+      const d = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (res.status === 404 && Array.isArray(d?.fields)) {
+          mutationEpochRef.current += 1;
+          setFields(d.fields);
+        }
+        setFieldFormError(
+          d?.error || (editingField ? 'Failed to update field' : 'Failed to add field')
+        );
+        return;
+      }
+
+      mutationEpochRef.current += 1;
+      if (Array.isArray(d?.fields)) {
+        setFields(d.fields);
       } else {
-        const res = await authFetch('/api/admin/client-form/fields', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        ok = res.ok;
-        if (!ok) {
-          const d = await res.json();
-          setFieldFormError(d.error || 'Failed to add field');
-          return;
-        }
-        showToast('Field added');
+        await fetchAll({ silent: true });
       }
-      if (ok) {
-        setShowFieldModal(false);
-        setEditingField(null);
-        fetchAll();
-      }
+      setShowFieldModal(false);
+      setEditingField(null);
+      setLoadError(null);
+      showToast(editingField ? 'Field updated' : 'Field added');
+      broadcastDataChanged('client-form-config');
     } catch {
       setFieldFormError('Network error. Please try again.');
+    } finally {
+      setSavingField(false);
     }
   };
 
   const handleToggleFieldEnabled = async (field: ClientFormField) => {
-    const res = await authFetch(`/api/admin/client-form/fields/${field.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: !field.enabled }),
-    });
-    if (res.ok) {
-      setFields((prev) =>
-        prev.map((f) => (f.id === field.id ? { ...f, enabled: !field.enabled } : f))
-      );
+    if (togglingFieldIds[field.id]) return;
+    setTogglingFieldIds((prev) => ({ ...prev, [field.id]: true }));
+    try {
+      const res = await authFetch(`/api/admin/client-form/fields/${field.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !field.enabled }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (Array.isArray(d?.fields)) {
+          mutationEpochRef.current += 1;
+          setFields(d.fields);
+        } else {
+          await fetchAll({ silent: true });
+        }
+        showToast(d?.error || 'Failed to update field visibility', 'error');
+        return;
+      }
+
+      mutationEpochRef.current += 1;
+      if (Array.isArray(d?.fields)) {
+        setFields(d.fields);
+      } else if (d?.field) {
+        setFields((prev) => prev.map((f) => (f.id === field.id ? d.field : f)));
+      } else {
+        setFields((prev) =>
+          prev.map((f) => (f.id === field.id ? { ...f, enabled: !field.enabled } : f))
+        );
+      }
       showToast(field.enabled ? 'Field hidden from form' : 'Field visible on form');
+      broadcastDataChanged('client-form-config');
+    } catch {
+      showToast('Network error while updating field', 'error');
+    } finally {
+      setTogglingFieldIds((prev) => {
+        const next = { ...prev };
+        delete next[field.id];
+        return next;
+      });
     }
   };
 
   const handleMoveField = async (index: number, direction: 'up' | 'down') => {
+    if (reorderingFields) return;
     const target = direction === 'up' ? index - 1 : index + 1;
     if (target < 0 || target >= fields.length) return;
     const reordered = [...fields];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(target, 0, moved);
-    const res = await authFetch('/api/admin/client-form/fields/reorder', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: reordered.map((f) => f.id) }),
-    });
-    if (res.ok) {
-      const d = await res.json();
-      setFields(d.fields || reordered);
+
+    setReorderingFields(true);
+    try {
+      const res = await authFetch('/api/admin/client-form/fields/reorder', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: reordered.map((f) => f.id) }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (Array.isArray(d?.fields)) {
+          mutationEpochRef.current += 1;
+          setFields(d.fields);
+        } else {
+          await fetchAll({ silent: true });
+        }
+        showToast(d?.error || 'Failed to reorder fields', 'error');
+        return;
+      }
+      mutationEpochRef.current += 1;
+      setFields(Array.isArray(d?.fields) ? d.fields : reordered);
       showToast('Field order updated');
+      broadcastDataChanged('client-form-config');
+    } catch {
+      showToast('Network error while reordering fields', 'error');
+    } finally {
+      setReorderingFields(false);
     }
   };
 
@@ -255,6 +371,7 @@ export const ClientFormSettingsPage: React.FC = () => {
 
   const handleSaveChecklist = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingChecklist) return;
     setChecklistFormError(null);
     if (!checklistForm.label.trim()) {
       setChecklistFormError('Checklist label is required');
@@ -263,77 +380,125 @@ export const ClientFormSettingsPage: React.FC = () => {
 
     const payload = { label: checklistForm.label.trim(), enabled: checklistForm.enabled };
 
+    setSavingChecklist(true);
     try {
-      let ok = false;
-      if (editingChecklist) {
-        const res = await authFetch(`/api/admin/client-form/checklist/${editingChecklist.id}`, {
-          method: 'PATCH',
+      const res = await authFetch(
+        editingChecklist
+          ? `/api/admin/client-form/checklist/${editingChecklist.id}`
+          : '/api/admin/client-form/checklist',
+        {
+          method: editingChecklist ? 'PATCH' : 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
-        });
-        ok = res.ok;
-        if (!ok) {
-          const d = await res.json();
-          setChecklistFormError(d.error || 'Failed to update item');
-          return;
         }
-        showToast('Checklist item updated');
+      );
+      const d = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (res.status === 404 && Array.isArray(d?.checklist)) {
+          mutationEpochRef.current += 1;
+          setChecklist(d.checklist);
+        }
+        setChecklistFormError(
+          d?.error || (editingChecklist ? 'Failed to update item' : 'Failed to add item')
+        );
+        return;
+      }
+
+      mutationEpochRef.current += 1;
+      if (Array.isArray(d?.checklist)) {
+        setChecklist(d.checklist);
       } else {
-        const res = await authFetch('/api/admin/client-form/checklist', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        ok = res.ok;
-        if (!ok) {
-          const d = await res.json();
-          setChecklistFormError(d.error || 'Failed to add item');
-          return;
-        }
-        showToast('Checklist item added');
+        await fetchAll({ silent: true });
       }
-      if (ok) {
-        setShowChecklistModal(false);
-        setEditingChecklist(null);
-        fetchAll();
-        broadcastDataChanged('client-form-config');
-      }
+      setShowChecklistModal(false);
+      setEditingChecklist(null);
+      setLoadError(null);
+      showToast(editingChecklist ? 'Checklist item updated' : 'Checklist item added');
+      broadcastDataChanged('client-form-config');
     } catch {
       setChecklistFormError('Network error. Please try again.');
+    } finally {
+      setSavingChecklist(false);
     }
   };
 
   const handleToggleChecklistEnabled = async (item: WebsiteChecklistItem) => {
-    const res = await authFetch(`/api/admin/client-form/checklist/${item.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: !item.enabled }),
-    });
-    if (res.ok) {
-      setChecklist((prev) =>
-        prev.map((c) => (c.id === item.id ? { ...c, enabled: !item.enabled } : c))
-      );
+    if (togglingChecklistIds[item.id]) return;
+    setTogglingChecklistIds((prev) => ({ ...prev, [item.id]: true }));
+    try {
+      const res = await authFetch(`/api/admin/client-form/checklist/${item.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !item.enabled }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (Array.isArray(d?.checklist)) {
+          mutationEpochRef.current += 1;
+          setChecklist(d.checklist);
+        } else {
+          await fetchAll({ silent: true });
+        }
+        showToast(d?.error || 'Failed to update checklist item', 'error');
+        return;
+      }
+      mutationEpochRef.current += 1;
+      if (Array.isArray(d?.checklist)) {
+        setChecklist(d.checklist);
+      } else if (d?.item) {
+        setChecklist((prev) => prev.map((c) => (c.id === item.id ? d.item : c)));
+      } else {
+        setChecklist((prev) =>
+          prev.map((c) => (c.id === item.id ? { ...c, enabled: !item.enabled } : c))
+        );
+      }
       showToast(item.enabled ? 'Checklist item hidden' : 'Checklist item shown');
       broadcastDataChanged('client-form-config');
+    } catch {
+      showToast('Network error while updating checklist item', 'error');
+    } finally {
+      setTogglingChecklistIds((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
     }
   };
 
   const handleMoveChecklist = async (index: number, direction: 'up' | 'down') => {
+    if (reorderingChecklist) return;
     const target = direction === 'up' ? index - 1 : index + 1;
     if (target < 0 || target >= checklist.length) return;
     const reordered = [...checklist];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(target, 0, moved);
-    const res = await authFetch('/api/admin/client-form/checklist/reorder', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: reordered.map((c) => c.id) }),
-    });
-    if (res.ok) {
-      const d = await res.json();
-      setChecklist(d.checklist || reordered);
+
+    setReorderingChecklist(true);
+    try {
+      const res = await authFetch('/api/admin/client-form/checklist/reorder', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: reordered.map((c) => c.id) }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (Array.isArray(d?.checklist)) {
+          mutationEpochRef.current += 1;
+          setChecklist(d.checklist);
+        } else {
+          await fetchAll({ silent: true });
+        }
+        showToast(d?.error || 'Failed to reorder checklist', 'error');
+        return;
+      }
+      mutationEpochRef.current += 1;
+      setChecklist(Array.isArray(d?.checklist) ? d.checklist : reordered);
       showToast('Checklist order updated');
       broadcastDataChanged('client-form-config');
+    } catch {
+      showToast('Network error while reordering checklist', 'error');
+    } finally {
+      setReorderingChecklist(false);
     }
   };
 
@@ -347,8 +512,9 @@ export const ClientFormSettingsPage: React.FC = () => {
         : `/api/admin/client-form/checklist/${deleteTarget.id}`;
     try {
       const res = await authFetch(endpoint, { method: 'DELETE' });
+      const d = await res.json().catch(() => null);
       if (res.ok) {
-        const d = await res.json().catch(() => null);
+        mutationEpochRef.current += 1;
         // Server returns the fully re-numbered list — use it directly so the
         // table reflects the permanent deletion immediately.
         if (deleteTarget.kind === 'field' && Array.isArray(d?.fields)) {
@@ -356,21 +522,25 @@ export const ClientFormSettingsPage: React.FC = () => {
         } else if (deleteTarget.kind === 'checklist' && Array.isArray(d?.checklist)) {
           setChecklist(d.checklist);
         } else {
-          fetchAll();
+          await fetchAll({ silent: true });
         }
-        if (deleteTarget.kind === 'checklist') broadcastDataChanged('client-form-config');
+        broadcastDataChanged('client-form-config');
         setDeleteTarget(null);
         showToast(deleteTarget.kind === 'field' ? 'Field deleted' : 'Checklist item deleted');
-      } else {
-        const d = await res.json().catch(() => null);
-        // Item already gone (404) — refresh and treat as success.
-        if (res.status === 404) {
-          setDeleteTarget(null);
-          showToast('Item no longer exists — list refreshed');
-          fetchAll();
+      } else if (res.status === 404) {
+        mutationEpochRef.current += 1;
+        if (deleteTarget.kind === 'field' && Array.isArray(d?.fields)) {
+          setFields(d.fields);
+        } else if (deleteTarget.kind === 'checklist' && Array.isArray(d?.checklist)) {
+          setChecklist(d.checklist);
         } else {
-          setDeleteError(d?.error || 'Failed to delete. Please try again.');
+          await fetchAll({ silent: true });
         }
+        broadcastDataChanged('client-form-config');
+        setDeleteTarget(null);
+        showToast('Item no longer exists — list refreshed');
+      } else {
+        setDeleteError(d?.error || 'Failed to delete. Please try again.');
       }
     } catch {
       setDeleteError('Network error. Please try again.');
@@ -390,10 +560,20 @@ export const ClientFormSettingsPage: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Toast */}
-      {toastMessage && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 text-xs font-semibold text-emerald-800 dark:text-emerald-200 shadow-lg animate-in fade-in slide-in-from-bottom-2">
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-          <span>{toastMessage}</span>
+      {toast && (
+        <div
+          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border px-4 py-3 text-xs font-semibold shadow-lg animate-in fade-in slide-in-from-bottom-2 ${
+            toast.kind === 'error'
+              ? 'border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 text-rose-800 dark:text-rose-200'
+              : 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          {toast.kind === 'error' ? (
+            <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          ) : (
+            <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+          )}
+          <span>{toast.message}</span>
         </div>
       )}
 
@@ -409,6 +589,22 @@ export const ClientFormSettingsPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {loadError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchAll()}
+            className="rounded-md border border-rose-300 dark:border-rose-500/40 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-100 dark:hover:bg-rose-500/20"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex gap-2 border-b border-slate-200 dark:border-slate-700">
@@ -492,7 +688,7 @@ export const ClientFormSettingsPage: React.FC = () => {
                           </span>
                           <div className="flex flex-col">
                             <button
-                              disabled={idx === 0}
+                              disabled={idx === 0 || reorderingFields}
                               onClick={() => handleMoveField(idx, 'up')}
                               className="p-0.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-20"
                               title="Move Up"
@@ -500,7 +696,7 @@ export const ClientFormSettingsPage: React.FC = () => {
                               <ArrowUp className="h-3 w-3" />
                             </button>
                             <button
-                              disabled={idx === fields.length - 1}
+                              disabled={idx === fields.length - 1 || reorderingFields}
                               onClick={() => handleMoveField(idx, 'down')}
                               className="p-0.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-20"
                               title="Move Down"
@@ -537,8 +733,9 @@ export const ClientFormSettingsPage: React.FC = () => {
                       <td className="py-3.5 px-4 text-center">
                         <button
                           type="button"
+                          disabled={Boolean(togglingFieldIds[field.id])}
                           onClick={() => handleToggleFieldEnabled(field)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden disabled:opacity-50 ${
                             field.enabled ? 'bg-indigo-600' : 'bg-slate-300'
                           }`}
                           title={field.enabled ? 'Click to hide' : 'Click to show'}
@@ -620,7 +817,7 @@ export const ClientFormSettingsPage: React.FC = () => {
                           </span>
                           <div className="flex flex-col">
                             <button
-                              disabled={idx === 0}
+                              disabled={idx === 0 || reorderingChecklist}
                               onClick={() => handleMoveChecklist(idx, 'up')}
                               className="p-0.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-20"
                               title="Move Up"
@@ -628,7 +825,7 @@ export const ClientFormSettingsPage: React.FC = () => {
                               <ArrowUp className="h-3 w-3" />
                             </button>
                             <button
-                              disabled={idx === checklist.length - 1}
+                              disabled={idx === checklist.length - 1 || reorderingChecklist}
                               onClick={() => handleMoveChecklist(idx, 'down')}
                               className="p-0.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-20"
                               title="Move Down"
@@ -642,8 +839,9 @@ export const ClientFormSettingsPage: React.FC = () => {
                       <td className="py-3.5 px-4 text-center">
                         <button
                           type="button"
+                          disabled={Boolean(togglingChecklistIds[item.id])}
                           onClick={() => handleToggleChecklistEnabled(item)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden disabled:opacity-50 ${
                             item.enabled ? 'bg-indigo-600' : 'bg-slate-300'
                           }`}
                           title={item.enabled ? 'Click to hide' : 'Click to show'}
@@ -802,16 +1000,22 @@ export const ClientFormSettingsPage: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={savingField}
                   onClick={() => setShowFieldModal(false)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
+                  disabled={savingField}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700 disabled:opacity-60"
                 >
-                  {editingField ? 'Save Changes' : 'Add Field'}
+                  {savingField
+                    ? 'Saving...'
+                    : editingField
+                      ? 'Save Changes'
+                      : 'Add Field'}
                 </button>
               </div>
             </form>
@@ -868,16 +1072,22 @@ export const ClientFormSettingsPage: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={savingChecklist}
                   onClick={() => setShowChecklistModal(false)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
+                  disabled={savingChecklist}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700 disabled:opacity-60"
                 >
-                  {editingChecklist ? 'Save Changes' : 'Add Item'}
+                  {savingChecklist
+                    ? 'Saving...'
+                    : editingChecklist
+                      ? 'Save Changes'
+                      : 'Add Item'}
                 </button>
               </div>
             </form>

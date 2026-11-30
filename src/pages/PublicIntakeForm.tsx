@@ -9,6 +9,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { scopeMatches, subscribeDataChanged } from '../utils/liveSync';
 
 interface PublicIntakeFormProps {
   onGoToLogin: () => void;
@@ -90,16 +91,22 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
   };
 
   useEffect(() => {
-    // Re-fetch the live config on mount, on window focus, and every 30s so
-    // admin edits to fields/checklist appear here without a manual refresh.
+    // Re-fetch the live config on mount, on window focus, on live-sync events,
+    // and every 30s so admin edits to fields/checklist appear immediately.
+    let active = true;
     const refreshConfig = async () => {
       try {
         const res = await fetch('/api/client-form/config', { cache: 'no-store' });
-        if (!res.ok) return;
+        if (!res.ok || !active) return;
         const data = await res.json();
-        if (Array.isArray(data.checklist)) setWebsiteItems(data.checklist);
+        if (!active) return;
+        if (Array.isArray(data.checklist)) {
+          setWebsiteItems(
+            data.checklist.filter((c: any) => c.enabled === undefined || Boolean(c.enabled))
+          );
+        }
         if (Array.isArray(data.fields)) {
-          setCustomFields(data.fields.filter((f: any) => f.enabled !== false));
+          setCustomFields(data.fields.filter((f: any) => Boolean(f.enabled)));
         }
       } catch {
         // Config fetch failed — form still works without the dynamic sections
@@ -110,9 +117,14 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
     const handleFocus = () => refreshConfig();
     const interval = setInterval(refreshConfig, 30000);
     window.addEventListener('focus', handleFocus);
+    const unsub = subscribeDataChanged((scope) => {
+      if (scopeMatches(scope, 'client-form-config')) refreshConfig();
+    });
     return () => {
+      active = false;
       window.removeEventListener('focus', handleFocus);
       clearInterval(interval);
+      unsub();
     };
   }, []);
 
@@ -128,26 +140,6 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
         .map((s) => s.trim())
         .filter(Boolean);
     }
-  };
-
-  // Strip a trailing " N" (space + number) from field labels, e.g. "Name 0" → "Name".
-  // Only used for display — the raw label is still used for field matching/submission.
-  const cleanLabel = (label: string) => label.replace(/\s+\d+$/, '').trim();
-
-  // Sanitize free-text input based on field semantics:
-  //  - Name fields → letters and spaces only
-  //  - Phone/tel fields → digits only
-  //  - Number fields → digits only
-  const sanitizeInput = (field: { type: string; label: string }, value: string): string => {
-    const isNameField =
-      /name/.test(field.label.toLowerCase()) &&
-      !/(company|organization|business)/.test(field.label.toLowerCase());
-    if (isNameField) return value.replace(/[^a-zA-Z\s]/g, '');
-    if (field.type === 'tel' || /phone|contact number|mobile/.test(field.label.toLowerCase())) {
-      return value.replace(/\D/g, '');
-    }
-    if (field.type === 'number') return value.replace(/\D/g, '');
-    return value;
   };
 
   const validate = () => {
@@ -198,8 +190,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
       // aren't already captured as core lead columns (avoids duplication).
       const mappedIds = new Set(
         [nameField, emailField, phoneField, companyField, regionField]
-          .filter((f): f is { id: string } => Boolean(f))
-          .map((f) => f.id)
+          .flatMap((f) => (f ? [f.id] : []))
       );
       const selectedTypeLabels = selectedTypes
         .map((id) => websiteItems.find((item) => String(item.id) === id)?.label)
@@ -344,11 +335,11 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
         <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-white font-bold text-sm shadow-xs">
-              LT
+              BC
             </div>
             <div>
               <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white block leading-tight">
-                LeadTrack Enterprise
+                Bins CRM
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 block leading-tight">
                 Client Inquiry & Solutions Intake
@@ -593,7 +584,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                         return (
                           <div key={field.id} className={field.type === 'textarea' ? 'sm:col-span-2' : ''}>
                             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1" htmlFor={`intake-custom-${field.id}`}>
-                              {cleanLabel(field.label)} {field.required && <span className="text-rose-500 dark:text-rose-400">*</span>}
+                              {field.label} {field.required && <span className="text-rose-500 dark:text-rose-400">*</span>}
                             </label>
                             {field.type === 'textarea' ? (
                               <textarea
@@ -632,7 +623,11 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                                 id={`intake-custom-${field.id}`}
                                 value={val}
                                 onChange={(e) => {
-                                  const next = sanitizeInput(field, e.target.value);
+                                  const next = field.type === 'number'
+                                    ? e.target.value.replace(/\D/g, '')
+                                    : field.type === 'tel'
+                                      ? `${e.target.value.trimStart().startsWith('+') ? '+' : ''}${e.target.value.replace(/[^\d().\s-]/g, '')}`
+                                      : e.target.value;
                                   setCustomValues({ ...customValues, [field.id]: next });
                                   // Clear stale warning while typing; re-check on blur.
                                   if (emailDupWarning) setEmailDupWarning(null);
@@ -760,7 +755,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
                     )}
                   </button>
                   <p className="mt-2 text-center text-[11px] text-slate-400 dark:text-slate-500">
-                    Protected by LeadTrack Enterprise Rule Engine. Data encrypted in transit.
+                    Protected by Bins CRM Rule Engine. Data encrypted in transit.
                   </p>
                 </div>
               </form>
@@ -771,7 +766,7 @@ export const PublicIntakeForm: React.FC<PublicIntakeFormProps> = ({
 
       {/* Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-4 text-center text-xs text-slate-400 dark:text-slate-500">
-        LeadTrack Inbound Routing System &copy; 2026. Automated Assignment Rule Engine Active.
+        Bins CRM Inbound Routing System &copy; 2026. Automated Assignment Rule Engine Active.
       </footer>
     </div>
   );

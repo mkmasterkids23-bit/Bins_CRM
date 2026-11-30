@@ -1,5 +1,19 @@
-﻿import { Pool, PoolClient } from 'pg';
-import { queryAll, queryOne, runQuery } from './db.js';
+import { Pool, PoolClient } from 'pg';
+import { queryAll, queryOne, runQuery, withDbTransaction } from './db.js';
+
+export class SupabaseNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SupabaseNotFoundError';
+  }
+}
+
+export class SupabaseConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SupabaseConflictError';
+  }
+}
 
 type StaffRow = {
   id: string;
@@ -30,6 +44,24 @@ export function supabasePersistenceEnabled(): boolean {
   );
 }
 
+/**
+ * Supabase's pooler always speaks TLS, so the pool forces it on. A Postgres
+ * listening on this machine (local development, or a self-hosted instance) has
+ * no TLS listener, and negotiating TLS against it fails the handshake outright.
+ * Only non-loopback hosts therefore require TLS; everything else keeps the
+ * previous behaviour.
+ */
+function requiresTls(connectionString: string): boolean {
+  let host: string;
+  try {
+    host = new URL(connectionString).hostname;
+  } catch {
+    return true; // unparseable DSN: keep the old, TLS-forcing behaviour
+  }
+  if (!host) return false; // unix-socket style DSN, no TLS to negotiate
+  return host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]';
+}
+
 export function getPool(): Pool {
   if (pool) return pool;
   const connectionString =
@@ -39,7 +71,7 @@ export function getPool(): Pool {
   }
   pool = new Pool({
     connectionString,
-    ssl: { rejectUnauthorized: false },
+    ssl: requiresTls(connectionString) ? { rejectUnauthorized: false } : false,
     connectionTimeoutMillis: 10000,
     idleTimeoutMillis: 30000,
     max: 5,
@@ -179,7 +211,7 @@ export async function createSupabaseStaff(input: {
       return Number.isSafeInteger(suffix) ? Math.max(max, suffix) : max;
     }, 0);
     const localId = Math.max(input.minId, remoteMax + 1);
-    const uuid = `b0000000-0000-4000-8000-${localId.toString().padStart(12, '0')}`;
+    const uuid = `b0000000-0000-4000-8000-${localId.toString(16).padStart(12, '0')}`;
     const existing = await client.query(
       'SELECT 1 FROM public.users WHERE lower(email) = lower($1) LIMIT 1',
       [input.email]
@@ -206,7 +238,7 @@ export async function createSupabaseStaff(input: {
 }
 
 export function supabaseUserUuid(localId: number): string {
-  return `b0000000-0000-4000-8000-${localId.toString().padStart(12, '0')}`;
+  return `b0000000-0000-4000-8000-${localId.toString(16).padStart(12, '0')}`;
 }
 
 export async function updateSupabaseStaff(input: {
@@ -364,7 +396,7 @@ export async function mirrorLeadAssignmentToSupabase(
     const assignments = ['assigned_to = $1', 'updated_at = now()'];
     const params: unknown[] = [
       assigneeId,
-      supabaseLeadUuid(leadId),
+      `c0000000-0000-4000-8000-${leadId.toString(16).padStart(12, '0')}`,
     ];
     const fields: Array<[keyof typeof changes, string]> = [
       ['name', 'name'],
@@ -396,7 +428,7 @@ export async function mirrorLeadAssignmentToSupabase(
       await client.query(
         `DELETE FROM public.lead_co_assignments
          WHERE lead_id = $1`,
-        [supabaseLeadUuid(leadId)]
+        [`c0000000-0000-4000-8000-${leadId.toString(16).padStart(12, '0')}`]
       );
     }
   });
@@ -410,15 +442,19 @@ export async function setSupabaseLeadDeleted(input: {
   deletedBy?: string | null;
 }): Promise<void> {
   await withSupabaseTransaction(async (client) => {
-    const leadUuid = supabaseLeadUuid(input.leadId);
+    const leadUuid = `c0000000-0000-4000-8000-${input.leadId.toString(16).padStart(12, '0')}`;
     const update = await client.query(
       `UPDATE public.clients
        SET deleted_at = $1, updated_at = now()
        WHERE id = $2`,
       [input.deletedAt, leadUuid]
     );
+    // If the lead isn't present in Supabase (it may have been created locally
+    // but never mirrored, or the Supabase row was removed), we still record
+    // the suppression and proceed with the local delete rather than failing
+    // the entire operation.
     if (!update.rowCount) {
-      throw new Error('Lead is not present in Supabase; import the CRM data before deleting it.');
+      console.warn(`[Supabase] Lead ${input.leadId} ("${input.name}") not found in Supabase clients; skipping remote delete.`);
     }
 
     if (input.deletedAt) {
@@ -484,7 +520,7 @@ export async function insertSupabaseLead(input: {
          expected_close_date = excluded.expected_close_date,
          assigned_to = excluded.assigned_to, updated_at = now()`,
       [
-        supabaseLeadUuid(input.id),
+        `c0000000-0000-4000-8000-${input.id.toString(16).padStart(12, '0')}`,
         input.name,
         input.email,
         input.phone,
@@ -514,7 +550,7 @@ export async function insertSupabaseLead(input: {
         `INSERT INTO public.lead_co_assignments (lead_id, user_id)
          VALUES ($1, $2) ON CONFLICT (lead_id, user_id) DO NOTHING`,
         [
-          supabaseLeadUuid(input.id),
+          `c0000000-0000-4000-8000-${input.id.toString(16).padStart(12, '0')}`,
           staff.rows[0].id,
         ]
       );
@@ -525,7 +561,7 @@ export async function insertSupabaseLead(input: {
          VALUES ($1, $2, $3)
          ON CONFLICT (lead_id, checklist_id) DO UPDATE SET label = excluded.label`,
         [
-          supabaseLeadUuid(input.id),
+          `c0000000-0000-4000-8000-${input.id.toString(16).padStart(12, '0')}`,
           requirement.checklist_id,
           requirement.label,
         ]
@@ -534,20 +570,9 @@ export async function insertSupabaseLead(input: {
   });
 }
 
-export function localLeadIdFromRemoteUuid(uuid: string | null | undefined): number | null {
-  const match = uuid?.match(/^c0000000-0000-4000-8000-([0-9a-f]{12})$/i);
-  if (!match) return null;
-  const id = Number.parseInt(match[1], 16);
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
-}
-
-export function supabaseLeadUuid(localId: number): string {
-  return `c0000000-0000-4000-8000-${localId.toString(16).padStart(12, '0')}`;
-}
-
 export async function syncSupabaseLeadAssignmentsToSqlite(): Promise<void> {
   // `is_final` may not exist on older Supabase databases until migration
-  // 20261012000000_final-leads.sql runs â€” probe first so the whole leads
+  // 20261012000000_final-leads.sql runs — probe first so the whole leads
   // list doesn't 503 in the meantime.
   let hasFinalFlag = true;
   try {
@@ -593,8 +618,10 @@ export async function syncSupabaseLeadAssignmentsToSqlite(): Promise<void> {
 
   const localLeadIds: number[] = [];
   for (const row of result.rows) {
-    const leadId = localLeadIdFromRemoteUuid(row.id);
-    if (leadId === null) continue;
+    const match = row.id.match(/^c0000000-0000-4000-8000-([0-9a-fA-F]{12})$/);
+    if (!match) continue;
+    const leadId = Number.parseInt(match[1], 16);
+    if (!Number.isSafeInteger(leadId) || leadId <= 0) continue;
     localLeadIds.push(leadId);
     const user = row.assigned_email
       ? queryOne<{ id: number }>('SELECT id FROM users WHERE lower(email) = lower(?)', [row.assigned_email])
@@ -671,8 +698,9 @@ export async function syncSupabaseLeadAssignmentsToSqlite(): Promise<void> {
     runQuery(`DELETE FROM lead_requirements WHERE lead_id IN (${placeholders})`, localLeadIds);
   }
   for (const assignment of remoteCoAssignments.rows) {
-    const leadId = localLeadIdFromRemoteUuid(assignment.lead_id);
-    if (leadId === null) continue;
+    const match = assignment.lead_id.match(/^c0000000-0000-4000-8000-([0-9a-fA-F]{12})$/);
+    if (!match) continue;
+    const leadId = Number.parseInt(match[1], 16);
     const user = queryOne<{ id: number }>(
       'SELECT id FROM users WHERE lower(email) = lower(?)',
       [assignment.email]
@@ -685,8 +713,9 @@ export async function syncSupabaseLeadAssignmentsToSqlite(): Promise<void> {
     }
   }
   for (const requirement of remoteRequirements.rows) {
-    const leadId = localLeadIdFromRemoteUuid(requirement.lead_id);
-    if (leadId === null) continue;
+    const match = requirement.lead_id.match(/^c0000000-0000-4000-8000-([0-9a-fA-F]{12})$/);
+    if (!match) continue;
+    const leadId = Number.parseInt(match[1], 16);
     if (localLeadIds.includes(leadId)) {
       runQuery(
         `INSERT OR IGNORE INTO lead_requirements (lead_id, checklist_id, label)
@@ -696,7 +725,12 @@ export async function syncSupabaseLeadAssignmentsToSqlite(): Promise<void> {
     }
   }
   for (const suppression of remoteSuppressions.rows) {
-    const localLeadId = localLeadIdFromRemoteUuid(suppression.lead_id);
+    let localLeadId: number | null = null;
+    const match = suppression.lead_id?.match(/^c0000000-0000-4000-8000-([0-9a-fA-F]{12})$/);
+    if (match) {
+      const id = Number.parseInt(match[1], 16);
+      if (Number.isSafeInteger(id) && id > 0) localLeadId = id;
+    }
     runQuery(
       `INSERT INTO lead_suppressions (sheet_row_id, lead_name, lead_id, deleted_by)
        VALUES (?, ?, ?, ?)
@@ -709,7 +743,7 @@ export async function syncSupabaseLeadAssignmentsToSqlite(): Promise<void> {
   }
 }
 
-type SupabaseClientFormField = {
+export type SupabaseClientFormField = {
   id: string;
   label: string;
   type: string;
@@ -734,19 +768,32 @@ function remoteFormFieldId(localId: number): string {
   if (!Number.isSafeInteger(localId) || localId <= 0 || localId >= 2 ** 48) {
     throw new Error(`Invalid local form-field id: ${localId}`);
   }
-  // Must match supabaseClientFormFieldLocalId(): last 12 hex chars of the UUID,
-  // parsed as base-16. Using hex (not decimal) so the round-trip is consistent.
-  return localId.toString(16).padStart(12, '0').slice(-12);
+  return localId.toString(16).padStart(12, '0');
 }
 
-export async function listSupabaseClientFormFields(): Promise<SupabaseClientFormField[]> {
-  const result = await getPool().query<SupabaseClientFormField>(
+function mappedRemoteFormFieldUuid(localId: number): string | null {
+  return (
+    queryOne<{ remote_id: string }>(
+      `SELECT remote_id FROM supabase_sync_ids WHERE entity = 'client_form_field' AND local_id = ?`,
+      [localId]
+    )?.remote_id ?? null
+  );
+}
+
+async function listSupabaseClientFormFieldsWithClient(
+  client: Pick<PoolClient, 'query'>
+): Promise<SupabaseClientFormField[]> {
+  const result = await client.query<SupabaseClientFormField>(
     `SELECT id::text, label, type, required, placeholder, options, enabled,
             sort_order, created_at
      FROM public.client_form_fields
      ORDER BY sort_order ASC, created_at ASC, id ASC`
   );
   return result.rows;
+}
+
+export async function listSupabaseClientFormFields(): Promise<SupabaseClientFormField[]> {
+  return listSupabaseClientFormFieldsWithClient(getPool());
 }
 
 export function syncSupabaseClientFormFieldsToSqlite(fields: SupabaseClientFormField[]): void {
@@ -757,27 +804,62 @@ export function syncSupabaseClientFormFieldsToSqlite(fields: SupabaseClientFormF
   if (new Set(mapped.map((field) => field.localId)).size !== mapped.length) {
     throw new Error('Supabase form-field ids could not be mapped uniquely to local ids.');
   }
-  runQuery('DELETE FROM client_form_fields');
-  for (const field of mapped) {
-    const createdAt =
-      field.created_at instanceof Date ? field.created_at.toISOString() : field.created_at;
+  withDbTransaction(() => {
+    const incomingIds = mapped.map((field) => field.localId);
+    if (incomingIds.length === 0) {
+      runQuery('DELETE FROM client_form_fields');
+      runQuery(`DELETE FROM supabase_sync_ids WHERE entity = 'client_form_field'`);
+      return;
+    }
+
+    const placeholders = incomingIds.map(() => '?').join(', ');
+    runQuery(`DELETE FROM client_form_fields WHERE id NOT IN (${placeholders})`, incomingIds);
     runQuery(
-      `INSERT INTO client_form_fields
-         (id, label, type, required, placeholder, options, enabled, sort_order, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        field.localId,
-        field.label,
-        field.type,
-        field.required ? 1 : 0,
-        field.placeholder,
-        field.options,
-        field.enabled ? 1 : 0,
-        field.sort_order,
-        createdAt,
-      ]
+      `DELETE FROM supabase_sync_ids WHERE entity = 'client_form_field' AND local_id NOT IN (${placeholders})`,
+      incomingIds
     );
-  }
+
+    for (const field of mapped) {
+      const createdAt =
+        field.created_at instanceof Date ? field.created_at.toISOString() : field.created_at;
+      runQuery(
+        `INSERT INTO client_form_fields
+           (id, label, type, required, placeholder, options, enabled, sort_order, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label,
+           type = excluded.type,
+           required = excluded.required,
+           placeholder = excluded.placeholder,
+           options = excluded.options,
+           enabled = excluded.enabled,
+           sort_order = excluded.sort_order,
+           created_at = excluded.created_at`,
+        [
+          field.localId,
+          field.label,
+          field.type,
+          field.required ? 1 : 0,
+          field.placeholder,
+          field.options,
+          field.enabled ? 1 : 0,
+          field.sort_order,
+          createdAt,
+        ]
+      );
+      runQuery(
+        `DELETE FROM supabase_sync_ids
+         WHERE entity = 'client_form_field' AND remote_id = ? AND local_id <> ?`,
+        [field.id, field.localId]
+      );
+      runQuery(
+        `INSERT INTO supabase_sync_ids (entity, local_id, remote_id)
+         VALUES ('client_form_field', ?, ?)
+         ON CONFLICT(entity, local_id) DO UPDATE SET remote_id = excluded.remote_id`,
+        [field.localId, field.id]
+      );
+    }
+  });
 }
 
 export async function createSupabaseClientFormField(input: {
@@ -787,24 +869,32 @@ export async function createSupabaseClientFormField(input: {
   placeholder: string | null;
   options: string | null;
   enabled: boolean;
-  sort_order: number;
-}): Promise<number> {
-  const result = await getPool().query<{ id: string }>(
-    `INSERT INTO public.client_form_fields
-       (label, type, required, placeholder, options, enabled, sort_order)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     RETURNING id::text`,
-    [
-      input.label,
-      input.type,
-      input.required,
-      input.placeholder,
-      input.options,
-      input.enabled,
-      input.sort_order,
-    ]
-  );
-  return supabaseClientFormFieldLocalId(result.rows[0].id);
+  sort_order?: number;
+}): Promise<{ localId: number; fields: SupabaseClientFormField[] }> {
+  return withSupabaseTransaction(async (client) => {
+    const orderRes = await client.query<{ next_order: number }>(
+      `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM public.client_form_fields`
+    );
+    const nextOrder = Number(orderRes.rows[0]?.next_order || 1);
+    const result = await client.query<{ id: string }>(
+      `INSERT INTO public.client_form_fields
+         (label, type, required, placeholder, options, enabled, sort_order)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id::text`,
+      [
+        input.label,
+        input.type,
+        input.required,
+        input.placeholder,
+        input.options,
+        input.enabled,
+        nextOrder,
+      ]
+    );
+    const localId = supabaseClientFormFieldLocalId(result.rows[0].id);
+    const fields = await listSupabaseClientFormFieldsWithClient(client);
+    return { localId, fields };
+  });
 }
 
 export async function updateSupabaseClientFormField(
@@ -813,48 +903,116 @@ export async function updateSupabaseClientFormField(
     label?: string;
     type?: string;
     required?: boolean;
-    placeholder?: string;
-    options?: string;
+    placeholder?: string | null;
+    options?: string | null;
     enabled?: boolean;
   }
-): Promise<void> {
-  const assignments: string[] = [];
-  const values: unknown[] = [];
-  for (const [key, value] of Object.entries(changes)) {
-    if (value === undefined) continue;
-    values.push(value);
-    assignments.push(`${key} = $${values.length}`);
-  }
-  if (!assignments.length) return;
-  values.push(remoteFormFieldId(localId));
-  const result = await getPool().query(
-    `UPDATE public.client_form_fields
-     SET ${assignments.join(', ')}
-     WHERE right(replace(id::text, '-', ''), 12) = $${values.length}`,
-    values
-  );
-  if (!result.rowCount) throw new Error('Form field is not present in Supabase.');
-}
-
-export async function deleteSupabaseClientFormField(localId: number): Promise<void> {
-  const result = await getPool().query(
-    `DELETE FROM public.client_form_fields
-     WHERE right(replace(id::text, '-', ''), 12) = $1`,
-    [remoteFormFieldId(localId)]
-  );
-  if (!result.rowCount) throw new Error('Form field is not present in Supabase.');
-}
-
-export async function reorderSupabaseClientFormFields(localIds: number[]): Promise<void> {
-  await withSupabaseTransaction(async (client) => {
-    for (let index = 0; index < localIds.length; index += 1) {
-      const result = await client.query(
-        `UPDATE public.client_form_fields SET sort_order = $1
-         WHERE right(replace(id::text, '-', ''), 12) = $2`,
-        [index + 1, remoteFormFieldId(localIds[index])]
-      );
-      if (!result.rowCount) throw new Error(`Form field ${localIds[index]} is not present in Supabase.`);
+): Promise<SupabaseClientFormField[]> {
+  return withSupabaseTransaction(async (client) => {
+    const assignments: string[] = [];
+    const values: unknown[] = [];
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined) continue;
+      values.push(value);
+      assignments.push(`${key} = $${values.length}`);
     }
+    if (!assignments.length) {
+      return listSupabaseClientFormFieldsWithClient(client);
+    }
+
+    const mappedUuid = mappedRemoteFormFieldUuid(localId);
+    let result;
+    if (mappedUuid) {
+      values.push(mappedUuid);
+      result = await client.query(
+        `UPDATE public.client_form_fields
+         SET ${assignments.join(', ')}
+         WHERE id = $${values.length}::uuid`,
+        values
+      );
+    } else {
+      values.push(remoteFormFieldId(localId));
+      result = await client.query(
+        `UPDATE public.client_form_fields
+         SET ${assignments.join(', ')}
+         WHERE right(replace(id::text, '-', ''), 12) = $${values.length}`,
+        values
+      );
+    }
+    if (!result.rowCount) {
+      throw new SupabaseNotFoundError('Form field is not present in Supabase.');
+    }
+    return listSupabaseClientFormFieldsWithClient(client);
+  });
+}
+
+export async function deleteSupabaseClientFormField(
+  localId: number
+): Promise<SupabaseClientFormField[]> {
+  return withSupabaseTransaction(async (client) => {
+    const mappedUuid = mappedRemoteFormFieldUuid(localId);
+    const result = mappedUuid
+      ? await client.query(
+          `DELETE FROM public.client_form_fields WHERE id = $1::uuid`,
+          [mappedUuid]
+        )
+      : await client.query(
+          `DELETE FROM public.client_form_fields
+           WHERE right(replace(id::text, '-', ''), 12) = $1`,
+          [remoteFormFieldId(localId)]
+        );
+    if (!result.rowCount) {
+      throw new SupabaseNotFoundError('Form field is not present in Supabase.');
+    }
+    await client.query(`
+      WITH ranked AS (
+        SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order ASC, created_at ASC, id ASC) AS rn
+        FROM public.client_form_fields
+      )
+      UPDATE public.client_form_fields f
+      SET sort_order = ranked.rn
+      FROM ranked
+      WHERE f.id = ranked.id AND f.sort_order IS DISTINCT FROM ranked.rn
+    `);
+    return listSupabaseClientFormFieldsWithClient(client);
+  });
+}
+
+export async function reorderSupabaseClientFormFields(
+  localIds: number[]
+): Promise<SupabaseClientFormField[]> {
+  if (localIds.some((id) => !Number.isSafeInteger(id) || id <= 0 || id >= 2 ** 48)) {
+    throw new SupabaseConflictError('Invalid form field id in reorder request.');
+  }
+  if (new Set(localIds).size !== localIds.length) {
+    throw new SupabaseConflictError('Duplicate form field ids in reorder request.');
+  }
+  return withSupabaseTransaction(async (client) => {
+    const existing = await client.query<{ id: string }>(
+      `SELECT id::text FROM public.client_form_fields
+       ORDER BY sort_order ASC, created_at ASC, id ASC
+       FOR UPDATE`
+    );
+    const uuidByLocalId = new Map<number, string>();
+    for (const row of existing.rows) {
+      uuidByLocalId.set(supabaseClientFormFieldLocalId(row.id), row.id);
+    }
+    if (
+      localIds.length !== uuidByLocalId.size ||
+      localIds.some((id) => !uuidByLocalId.has(id))
+    ) {
+      throw new SupabaseConflictError(
+        'Form fields changed concurrently; please refresh and try again.'
+      );
+    }
+    for (let index = 0; index < localIds.length; index += 1) {
+      const uuid = uuidByLocalId.get(localIds[index])!;
+      await client.query(
+        `UPDATE public.client_form_fields SET sort_order = $1 WHERE id = $2::uuid`,
+        [index + 1, uuid]
+      );
+    }
+    return listSupabaseClientFormFieldsWithClient(client);
   });
 }
 
@@ -871,25 +1029,24 @@ async function supabaseUserIdForEmail(email: string): Promise<string> {
 
 export async function syncWebsiteTypeAssignmentsToSupabase(
   assignments: Array<{ checklist_id: number; user_ids: number[] }>,
-  checklist: Array<{ id: number; label: string; enabled: boolean | number; sort_order: number }>
+  _checklist?: Array<{ id: number; label: string; enabled: boolean | number; sort_order: number }>
 ): Promise<void> {
   await withSupabaseTransaction(async (client) => {
-    for (const type of checklist) {
-      await client.query(
-        `INSERT INTO public.website_checklist (id, label, enabled, sort_order)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (id) DO UPDATE SET label = excluded.label,
-           enabled = excluded.enabled, sort_order = excluded.sort_order`,
-        [type.id, type.label, Boolean(type.enabled), type.sort_order]
-      );
-    }
     const admins = await client.query<{ id: string }>(
       `SELECT id::text FROM public.users
        WHERE role = 'admin' AND is_active ORDER BY email LIMIT 1`
     );
     if (!admins.rowCount) throw new Error('An active Supabase admin is required for routing.');
 
+    const existingTypes = await client.query<{ id: number }>(
+      'SELECT id FROM public.website_checklist'
+    );
+    const liveTypeIds = new Set(existingTypes.rows.map((r: { id: number }) => r.id));
+
     for (const assignment of assignments) {
+      if (!liveTypeIds.has(assignment.checklist_id)) {
+        continue;
+      }
       const emails = assignment.user_ids
         .map((id) => queryOne<{ email: string }>('SELECT email FROM users WHERE id = ?', [id])?.email)
         .filter((email): email is string => Boolean(email));
@@ -948,37 +1105,43 @@ export async function listSupabaseWebsiteChecklist(): Promise<
 export function syncSupabaseWebsiteChecklistToSqlite(
   checklist: Array<{ id: number; label: string; enabled: boolean; sort_order: number }>
 ): void {
-  const ids = checklist.map((type) => type.id);
-  const localTypes = queryAll<{ id: number }>('SELECT id FROM website_checklist');
-  for (const local of localTypes) {
-    if (ids.includes(local.id)) continue;
-    runQuery('DELETE FROM website_type_assignments WHERE checklist_id = ?', [local.id]);
-    runQuery('DELETE FROM lead_requirements WHERE checklist_id = ?', [local.id]);
-    runQuery('DELETE FROM website_checklist WHERE id = ?', [local.id]);
-  }
-  for (const type of checklist) {
-    runQuery(
-      `INSERT INTO website_checklist (id, label, enabled, sort_order)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         label = excluded.label,
-         enabled = excluded.enabled,
-         sort_order = excluded.sort_order`,
-      [type.id, type.label, type.enabled ? 1 : 0, type.sort_order]
-    );
-  }
+  withDbTransaction(() => {
+    const ids = checklist.map((type) => type.id);
+    const localTypes = queryAll<{ id: number }>('SELECT id FROM website_checklist');
+    for (const local of localTypes) {
+      if (ids.includes(local.id)) continue;
+      runQuery('DELETE FROM website_type_assignments WHERE checklist_id = ?', [local.id]);
+      runQuery('DELETE FROM lead_requirements WHERE checklist_id = ?', [local.id]);
+      runQuery('DELETE FROM website_checklist WHERE id = ?', [local.id]);
+    }
+    for (const type of checklist) {
+      runQuery(
+        `INSERT INTO website_checklist (id, label, enabled, sort_order)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label,
+           enabled = excluded.enabled,
+           sort_order = excluded.sort_order`,
+        [type.id, type.label, type.enabled ? 1 : 0, type.sort_order]
+      );
+    }
+  });
 }
 
 export async function createSupabaseWebsiteChecklist(input: {
   label: string;
   enabled: boolean;
-  sort_order: number;
+  sort_order?: number;
 }): Promise<number> {
   return withSupabaseTransaction(async (client) => {
+    const orderRes = await client.query<{ next_order: number }>(
+      `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM public.website_checklist`
+    );
+    const nextOrder = Number(orderRes.rows[0]?.next_order || 1);
     const result = await client.query<{ id: number }>(
       `INSERT INTO public.website_checklist (label, enabled, sort_order)
        VALUES ($1, $2, $3) RETURNING id`,
-      [input.label, input.enabled, input.sort_order]
+      [input.label, input.enabled, nextOrder]
     );
     return result.rows[0].id;
   });
@@ -1004,26 +1167,62 @@ export async function updateSupabaseWebsiteChecklist(input: {
     `UPDATE public.website_checklist SET ${updates.join(', ')} WHERE id = $1`,
     values
   );
-  if (!result.rowCount) throw new Error('Website type is not present in Supabase.');
+  if (!result.rowCount) {
+    throw new SupabaseNotFoundError('Website type is not present in Supabase.');
+  }
 }
 
-export async function deleteSupabaseWebsiteChecklist(id: number): Promise<void> {
-  const result = await getPool().query(
-    'DELETE FROM public.website_checklist WHERE id = $1',
-    [id]
-  );
-  if (!result.rowCount) throw new Error('Website type is not present in Supabase.');
+export async function deleteSupabaseWebsiteChecklist(
+  id: number
+): Promise<Array<{ id: number; label: string; enabled: boolean; sort_order: number }>> {
+  return withSupabaseTransaction(async (client) => {
+    const result = await client.query(
+      'DELETE FROM public.website_checklist WHERE id = $1',
+      [id]
+    );
+    if (!result.rowCount) {
+      throw new SupabaseNotFoundError('Website type is not present in Supabase.');
+    }
+    await client.query(`
+      WITH ranked AS (
+        SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order ASC, id ASC) AS rn
+        FROM public.website_checklist
+      )
+      UPDATE public.website_checklist w
+      SET sort_order = ranked.rn
+      FROM ranked
+      WHERE w.id = ranked.id AND w.sort_order IS DISTINCT FROM ranked.rn
+    `);
+    const remaining = await client.query<{
+      id: number;
+      label: string;
+      enabled: boolean;
+      sort_order: number;
+    }>(
+      `SELECT id, label, enabled, sort_order
+       FROM public.website_checklist
+       ORDER BY sort_order ASC, id ASC`
+    );
+    return remaining.rows;
+  });
 }
 
 export async function reorderSupabaseWebsiteChecklist(ids: number[]): Promise<void> {
+  if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new SupabaseConflictError('Invalid checklist id in reorder request.');
+  }
+  if (new Set(ids).size !== ids.length) {
+    throw new SupabaseConflictError('Duplicate checklist ids in reorder request.');
+  }
   await withSupabaseTransaction(async (client) => {
     const existing = await client.query<{ id: number }>(
-      'SELECT id FROM public.website_checklist ORDER BY id'
+      'SELECT id FROM public.website_checklist ORDER BY id FOR UPDATE'
     );
-    const validIds = new Set(existing.rows.map((row) => row.id));
-    if (ids.length !== validIds.size || new Set(ids).size !== ids.length ||
-        ids.some((id) => !validIds.has(id))) {
-      throw new Error('Checklist order must include every existing website type exactly once.');
+    const validIds = new Set(existing.rows.map((row: { id: number }) => row.id));
+    if (ids.length !== validIds.size || ids.some((id) => !validIds.has(id))) {
+      throw new SupabaseConflictError(
+        'Checklist order must include every existing website type exactly once.'
+      );
     }
     for (const [index, id] of ids.entries()) {
       await client.query(
@@ -1035,24 +1234,18 @@ export async function reorderSupabaseWebsiteChecklist(ids: number[]): Promise<vo
 }
 
 export async function ensureSupabaseAdminWebsiteTypeAssignments(
-  checklist: Array<{ id: number; label: string; enabled: number; sort_order: number }>
+  _checklist?: Array<{ id: number; label: string; enabled: number; sort_order: number }>
 ): Promise<void> {
   await withSupabaseTransaction(async (client) => {
-    for (const type of checklist) {
-      await client.query(
-        `INSERT INTO public.website_checklist (id, label, enabled, sort_order)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (id) DO UPDATE SET label = excluded.label,
-           enabled = excluded.enabled, sort_order = excluded.sort_order`,
-        [type.id, type.label, Boolean(type.enabled), type.sort_order]
-      );
-    }
     const admin = await client.query<{ id: string }>(
       `SELECT id::text FROM public.users
        WHERE role = 'admin' AND is_active ORDER BY email LIMIT 1`
     );
     if (!admin.rowCount) throw new Error('An active Supabase admin is required for routing.');
-    for (const type of checklist) {
+    const liveTypes = await client.query<{ id: number }>(
+      'SELECT id FROM public.website_checklist'
+    );
+    for (const type of liveTypes.rows) {
       const exists = await client.query(
         `SELECT 1 FROM public.website_type_assignments a
          JOIN public.users u ON u.id = a.user_id

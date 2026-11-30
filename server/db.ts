@@ -95,6 +95,8 @@ function repairMissingIntakeActivity(db: Database): void {
   }
 }
 
+let txDepth = 0;
+
 export function saveDb(): void {
   if (!dbInstance) return;
   try {
@@ -104,6 +106,44 @@ export function saveDb(): void {
   } catch (err) {
     console.error('Failed to persist database:', err);
     throw err;
+  }
+}
+
+/**
+ * Executes `fn` inside a single SQLite transaction. Nested calls share the
+ * outermost transaction, and `saveDb()` is deferred until the outermost COMMIT
+ * so a failed multi-statement write (e.g. a table sync or delete + renumber)
+ * rolls back cleanly without ever persisting partial or empty state to disk.
+ */
+export function withDbTransaction<T>(fn: () => T): T {
+  if (!dbInstance) throw new Error('DB not initialized');
+  const isOutermost = txDepth === 0;
+  if (isOutermost) {
+    dbInstance.run('BEGIN');
+  }
+  txDepth += 1;
+  let committed = false;
+  try {
+    const result = fn();
+    if (isOutermost) {
+      dbInstance.run('COMMIT');
+      committed = true;
+    }
+    return result;
+  } catch (err) {
+    if (isOutermost && !committed) {
+      try {
+        dbInstance.run('ROLLBACK');
+      } catch {
+        // Ignore rollback error if transaction already closed
+      }
+    }
+    throw err;
+  } finally {
+    txDepth = Math.max(0, txDepth - 1);
+    if (isOutermost && committed) {
+      saveDb();
+    }
   }
 }
 
@@ -141,7 +181,9 @@ export function runQuery(sql: string, params: any[] = []): { lastInsertRowid: nu
   } catch (e) {
     console.error('Error fetching last_insert_rowid:', e);
   }
-  saveDb();
+  if (txDepth === 0) {
+    saveDb();
+  }
   return { lastInsertRowid, changes };
 }
 
@@ -1139,10 +1181,15 @@ function initSchemaAndSeed(db: Database) {
   }
 
   // Seed default client form fields and website-type checklist.
-  // ONLY on first-time table creation (see had* flags above) so that
-  // permanently deleting every row is respected across restarts.
+  // ONLY on first-time table creation (see had* flags above) AND ONLY when
+  // Supabase is not the backing store — when Supabase is configured, cold
+  // serverless instances must not seed phantom default rows that the admin
+  // already deleted in Supabase.
+  const supabaseBacked = Boolean(
+    process.env.SUPABASE_DATABASE_URL || process.env.DATABASE_URL || process.env.PG_URL
+  );
   try {
-    if (!hadClientFormFields) {
+    if (!hadClientFormFields && !supabaseBacked) {
       db.run(`
         INSERT INTO client_form_fields (label, type, required, placeholder, options, enabled, sort_order) VALUES
         ('Website Languages Needed', 'select', 0, 'Select languages', 'English,Arabic,Bilingual (English + Arabic),Other', 1, 1),
@@ -1152,7 +1199,7 @@ function initSchemaAndSeed(db: Database) {
       `);
     }
 
-    if (!hadWebsiteChecklist) {
+    if (!hadWebsiteChecklist && !supabaseBacked) {
       db.run(`
         INSERT INTO website_checklist (label, enabled, sort_order) VALUES
         ('Corporate / Company Website', 1, 1),
