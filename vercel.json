@@ -1,8 +1,9 @@
 {
   "version": 2,
   "installCommand": "npm install",
-  "buildCommand": "npx vite build",
+  "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "framework": "vite",
   "functions": {
     "api/index.ts": {
       "maxDuration": 30,
@@ -12,5 +13,8 @@
   "rewrites": [
     { "source": "/client-complaint/(.*)", "destination": "/" },
     { "source": "/api/(.*)", "destination": "/api/index.ts" }
-  ]
+  ],
+  "env": {
+    "SUPABASE_DATABASE_URL": "@supabase_database_url"
+  }
 }
