@@ -734,7 +734,9 @@ function remoteFormFieldId(localId: number): string {
   if (!Number.isSafeInteger(localId) || localId <= 0 || localId >= 2 ** 48) {
     throw new Error(`Invalid local form-field id: ${localId}`);
   }
-  return localId.toString().padStart(12, '0');
+  // Must match supabaseClientFormFieldLocalId(): last 12 hex chars of the UUID,
+  // parsed as base-16. Using hex (not decimal) so the round-trip is consistent.
+  return localId.toString(16).padStart(12, '0').slice(-12);
 }
 
 export async function listSupabaseClientFormFields(): Promise<SupabaseClientFormField[]> {

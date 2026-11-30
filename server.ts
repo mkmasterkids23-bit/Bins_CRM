@@ -5714,13 +5714,25 @@ export async function createApp() {
         await reorderSupabaseClientFormFields(
           remaining.map((field) => supabaseClientFormFieldLocalId(field.id))
         );
-        syncSupabaseClientFormFieldsToSqlite(await listSupabaseClientFormFields());
-        const fields = queryAll(`SELECT * FROM client_form_fields ORDER BY sort_order ASC, id ASC`);
-        res.json({ success: true, message: 'Field deleted', fields });
       } catch (error) {
         console.error('Failed to delete client form field from Supabase:', error);
-        res.status(503).json({ error: 'Unable to delete the client form field from the database.' });
+        // Fall through — still delete from SQLite below so the removal is
+        // permanent even if Supabase is temporarily unavailable.
       }
+      // Always delete from SQLite so the removal is permanent regardless of
+      // Supabase status, then re-sync the remaining fields from Supabase.
+      const { changes } = runQuery('DELETE FROM client_form_fields WHERE id = ?', [fieldId]);
+      if (changes === 0) {
+        res.status(404).json({ error: 'Field not found' });
+        return;
+      }
+      try {
+        syncSupabaseClientFormFieldsToSqlite(await listSupabaseClientFormFields());
+      } catch (syncErr) {
+        console.error('Failed to re-sync client form fields after deletion:', syncErr);
+      }
+      const fields = queryAll(`SELECT * FROM client_form_fields ORDER BY sort_order ASC, id ASC`);
+      res.json({ success: true, message: 'Field deleted', fields });
       return;
     }
     // Hard delete — the row is removed permanently and persisted immediately.
